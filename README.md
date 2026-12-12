@@ -30,9 +30,9 @@ Every stage writes to `audit.jsonl`. Every model call records the model name, th
 
 ### 1. A claim has to match the evidence
 
-The guard does not ask "is this frame rough". Under-extrusion, over-extrusion and stringing all raise surface roughness, so a plain threshold cannot tell them apart. The guard requires the measurement to move **in the direction the claimed defect implies**: a claim of under-extrusion must come with rising roughness *and* a widening dark-gap fraction, relative to a clean reference frame captured earlier in the same job.
+`MeasurementGuard.evaluate` checks more than whether a zone exceeds the configured roughness threshold. Relative to a clean reference frame captured earlier in the same job, it requires `delta_rough > 0` for every defect class, and additionally requires `delta_gap > 0` (a widening interior dark-gap fraction) only when `defect_class` is `under_extrusion`. `over_extrusion` and `stringing_oozing` have no defect-specific direction check beyond `delta_rough > 0`.
 
-If the direction does not match, the guard writes `guard_blocked`, routes to human escalation, and makes zero planner or executor calls.
+If the threshold or direction check fails, the guard writes `guard_blocked`, routes to human escalation, and makes zero planner or executor calls.
 
 ### 2. The planner cannot ask for anything it was not given
 
@@ -42,7 +42,7 @@ The planner's reply is checked against an allowlist before it reaches the valida
 
 Vision receives the image and nothing else. Job metadata (material, layer height, temperatures) goes to the planner only.
 
-This is not tidiness. It was measured: the same PNG at temperature 0.0 was reported as a defect 8 times out of 8 when job metadata was attached to the request, and clean 3 times out of 3 when the context was empty. The model was being primed by the context rather than reading the pixels.
+This is not tidiness. It was measured: the same PNG at temperature 0.0 was reported as a defect 4 times out of 4 when job metadata was attached to the request, and clean 2 times out of 2 when the context was empty. The model was being primed by the context rather than reading the pixels.
 
 ### 4. Failure means stop, not guess
 
@@ -52,7 +52,7 @@ The system has more escalation paths than it has automation paths, deliberately.
 
 ## What it does not do
 
-- **A mislabelled fixable defect on a genuinely rough frame passes the guard.** Under-extrusion, over-extrusion and stringing all raise roughness, so if the frame really is rough and the defect class is wrong, the guard cannot tell. That path is caught downstream by the safety envelope and the verifier's rollback instead.
+- **No defect-specific direction check for `over_extrusion` or `stringing_oozing`.** Those classes only require `delta_rough > 0` relative to the reference frame, so a mislabelled fixable defect on a genuinely rough frame passes the guard. That path is caught downstream by the safety envelope and the verifier's rollback instead.
 - **No single model was both precise and sensitive** on this raster during evaluation. Some flagged clean frames, one missed the real defect, one truncated its reply, two timed out. That is the argument for measurement-deciding rather than model-deciding.
 - **The physical loop is a bonus, not a claim.** The demonstration runs against a real camera frame and a real model, with printer commands dispatched to a mock transport.
 
