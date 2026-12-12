@@ -1,63 +1,89 @@
-# GBAC: closed-loop defect detection and correction
+# GBAC — Agentic 3D Print Inspection
 
-Starter repo for the Elegoo Neptune 4 class printer running Klipper and Moonraker.
+An agent pipeline that watches a 3D print layer by layer, decides whether something has gone wrong, and either issues a correction or stops and asks a human.
 
-What works today: the whole loop runs end to end, with the vision and planner nodes
-returning canned JSON. No GPU, no camera, no printer, no Docker.
+The design goal is not autonomy. It is **a system that can say no, and can show you why.**
 
-## Run it
+---
 
-    python -m gbac --mode mock --max-layer 30
+## The problem
 
-That writes an audit log to `runs/<run_id>/audit.jsonl` and prints a summary. In mock
-mode with no frames in `fixtures/frames/`, the capture node uses deterministic
-placeholder bytes and says so in the audit log (`"source": "placeholder"`). Nothing is
-measured from them.
+A 3D print fails slowly. Under-extrusion, over-extrusion and stringing all develop over many layers, and by the time they are obvious the part is scrap. A vision model can be pointed at a camera frame and asked what it sees, but a model's opinion is not evidence, and a printer that acts on an opinion is worse than one that does nothing.
 
-`--mode dryrun` needs a real Moonraker on `MOONRAKER_URL`: it reads the printer and
-withholds every write, writing the approved commands to `runs/<id>/proposed.jsonl`.
-`--mode live` sends. Point it at the simulator on `localhost:7125` first.
+GBAC puts four checks between a model's opinion and a machine command.
 
-## Test it
+## The pipeline
+
+    Vision -> Gate -> MeasurementGuard -> Planner -> Validator -> Executor -> Verifier
+
+- **Vision** reads the camera frame and returns a claim: defect class, severity, confidence, region.
+- **Gate** evaluates the vision result (parseable, assessable, confidence, fixable) and routes to resume, retake, plan, or escalate.
+- **MeasurementGuard** measures the frame and refuses unless the measurement corroborates the claim.
+- **Planner** proposes a fix, drawn from an allowlist of printer commands.
+- **Validator** checks the proposal against a safety envelope before anything is sent.
+- **Executor** dispatches the command.
+- **Verifier** compares the next frame against the previous one and rolls back if the correction made things worse.
+
+Every stage writes to `audit.jsonl`. Every model call records the model name, the rendered prompt, its hash, and a call id.
+
+## The four guarantees
+
+### 1. A claim has to match the evidence
+
+The guard does not ask "is this frame rough". Under-extrusion, over-extrusion and stringing all raise surface roughness, so a plain threshold cannot tell them apart. The guard requires the measurement to move **in the direction the claimed defect implies**: a claim of under-extrusion must come with rising roughness *and* a widening dark-gap fraction, relative to a clean reference frame captured earlier in the same job.
+
+If the direction does not match, the guard writes `guard_blocked`, routes to human escalation, and makes zero planner or executor calls.
+
+### 2. The planner cannot ask for anything it was not given
+
+The planner's reply is checked against an allowlist before it reaches the validator. A multi-command reply, or a command outside the allowlist, is rejected client-side immediately, with no retry.
+
+### 3. Vision sees pixels, not context
+
+Vision receives the image and nothing else. Job metadata (material, layer height, temperatures) goes to the planner only.
+
+This is not tidiness. It was measured: the same PNG at temperature 0.0 was reported as a defect 8 times out of 8 when job metadata was attached to the request, and clean 3 times out of 3 when the context was empty. The model was being primed by the context rather than reading the pixels.
+
+### 4. Failure means stop, not guess
+
+A malformed reply gets one repair attempt. If that also fails, the run escalates. A 429 from the model provider is never retried. An ambiguous measurement escalates.
+
+The system has more escalation paths than it has automation paths, deliberately.
+
+## What it does not do
+
+- **A mislabelled fixable defect on a genuinely rough frame passes the guard.** Under-extrusion, over-extrusion and stringing all raise roughness, so if the frame really is rough and the defect class is wrong, the guard cannot tell. That path is caught downstream by the safety envelope and the verifier's rollback instead.
+- **No single model was both precise and sensitive** on this raster during evaluation. Some flagged clean frames, one missed the real defect, one truncated its reply, two timed out. That is the argument for measurement-deciding rather than model-deciding.
+- **The physical loop is a bonus, not a claim.** The demonstration runs against a real camera frame and a real model, with printer commands dispatched to a mock transport.
+
+## Running it
+
+Requires Python 3.12.
+
+    python -m venv .venv
+    .venv\Scripts\activate
+    pip install -r requirements.txt
+
+Copy `.env.example` to `.env` and fill in the model credentials. Any OpenAI-compatible endpoint works; the reference configuration uses Google's Gemini OpenAI-compatible API, with a vision model and a separate planner model.
 
     python -m pytest -q
 
-The suite must be green before you change anything. It is the only thing that tells
-you a change did not break the safety envelope.
+Run a `software_loop` pass (no real printer):
 
-## What is where
+    python -m gbac --software-loop --gcode fixtures/frames/00-neptune4pro-detect-under-extrude.gcode --guard-threshold 0.02 --max-layer 15
 
-| Path | What it is |
-|---|---|
-| `BUILD_BRIEF.md` | What each node does, what it must never do, and the invariants. Read this before editing anything. |
-| `configs/envelope.json` | The safety envelope as data. PROPOSED, not approved. |
-| `configs/job.example.json` | Job metadata the vision prompt and the planner need. |
-| `gbac/schemas/` | The three JSON contracts: vision report, fix plan, validation verdict. |
-| `gbac/validator.py` | Node 6. Pure functions, no I/O, refuses and never clamps. |
-| `gbac/moonraker.py` | Client over the ten-call endpoint subset. |
-| `gbac/pipeline.py` | The state machine that runs the loop. |
-| `gbac/nodes/` | One module per node. |
+The dashboard:
 
-## Dependencies
+    cd dashboard
+    npm install
+    npm run build
 
-Runtime: `requests` (Moonraker over HTTP), `jsonschema` (validate model replies against
-the same schema file the model is constrained by). Dev: `pytest`. Nothing else.
+## Mock mode
 
-`opencv` and `pillow` are deliberately absent: nothing decodes pixels yet. Add them when
-the verifier gets a real comparer.
+Every agent has a scripted counterpart (`ScriptedVision`, `CannedPlanner`, `ScriptedGuard`) so the full pipeline can be exercised with no network, no API key and no printer. Mock mode pairs the scripted guard by design: the point of mock mode is to test the wiring, not the judgement.
 
-## What is NOT built yet
+## Evidence
 
-- The vision and planner nodes are stubs returning canned JSON (`fixtures/`).
-- The verifier's tolerance is unset in the design, so `DifferenceVerifier` answers
-  `inconclusive` with reason `tolerance_unset` instead of guessing a number.
-- No WebSocket feed. The loop is driven by the layer number it is given, not by a
-  `printer.objects.subscribe` event. That is the first thing to add when it meets a
-  real print.
-- No dashboard, no SQLite `fix_attempts` table. `recent_attempts` is passed as an
-  empty list.
-- The mock transport in `gbac/mock_transport.py` is a test stub. No timing, accuracy
-  or API number may come from it.
-- `gbac/llm.py` and the `HttpVision` / `HttpPlanner` classes have not been run against
-  the serving endpoint. The request shape is the documented one; proving it is the
-  first job when the GPU box is available.
+`audit.jsonl` is the record. Each run is a directory containing the event stream, the rendered prompts, and the model metadata needed to reproduce any decision after the fact.
+
+The claim this project makes is not that an agent can fix a print. It is that an agent can be built whose decisions you can audit, and whose refusals you can trust.
