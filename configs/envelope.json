@@ -1,0 +1,13 @@
+{
+  "version": "env-2026-12-10-proposed",
+  "status": "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off.",
+  "allowlist": ["M221", "M220", "M104", "SET_GCODE_OFFSET"],
+  "flow": {"min": 90, "max": 110},
+  "speed": {"min": 80, "max": 110},
+  "hotend": {"max_delta_c": 15, "max_abs_c": 260},
+  "z_offset": {"per_step_mm": 0.05, "total_mm": 0.2},
+  "max_commands_per_cycle": 2,
+  "max_replans": 1,
+  "fixable_classes": ["under_extrusion", "over_extrusion", "stringing_oozing"],
+  "mechanical_classes": ["warping_detachment", "spaghetti"]
+}

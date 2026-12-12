@@ -1,0 +1,680 @@
+"""Read-only local HTTP API over recorded GBAC runs under `runs/`.
+
+Uses Python stdlib `http.server` only, binds strictly to `127.0.0.1`, and
+exposes no write endpoints. Never infers ground truth from model outputs and
+never serves placeholder frames.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_RUNS_LIST_RE = re.compile(r"^/api/runs/?$")
+_RUN_DETAIL_RE = re.compile(r"^/api/runs/([^/]+)/?$")
+_RUN_FRAME_RE = re.compile(r"^/api/runs/([^/]+)/frames/(\d+)\.png$")
+_ACCURACY_RE = re.compile(r"^/api/accuracy/?$")
+
+
+class RunNotFound(FileNotFoundError):
+    """Requested run does not exist on disk."""
+
+
+class FrameNotRecorded(FileNotFoundError):
+    """Requested frame does not exist on disk as a recorded PNG."""
+
+    def __init__(self, message: str, *, frames_recorded: bool) -> None:
+        super().__init__(message)
+        self.frames_recorded = frames_recorded
+
+
+def _validate_run_dir(runs_dir: Path, run_id: str) -> Path:
+    if not run_id or not _SAFE_ID_RE.match(run_id) or run_id in (".", ".."):
+        raise RunNotFound(f"invalid run id {run_id!r}")
+    root = runs_dir.resolve()
+    candidate = (root / run_id).resolve()
+    if candidate.parent != root or not (candidate / "audit.jsonl").is_file():
+        raise RunNotFound(f"run {run_id!r} not found")
+    return candidate
+
+
+def _read_audit(audit_path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    with open(audit_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if text:
+                records.append(json.loads(text))
+    return records
+
+
+def _infer_job_context(payload: dict[str, Any]) -> bool | None:
+    if payload.get("job_context") is not None:
+        return bool(payload.get("job_context"))
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or "[USER]" not in prompt:
+        return None
+    user_part = prompt.split("[USER]", 1)[1].strip()
+    try:
+        parsed = json.loads(user_part)
+    except ValueError:
+        return None
+    job_obj = parsed.get("job") if isinstance(parsed, dict) else None
+    if isinstance(job_obj, dict):
+        return bool(job_obj)
+    return None
+
+
+def _extract_exchange_call_id(payload: dict[str, Any]) -> str | None:
+    if payload.get("response_id"):
+        return str(payload["response_id"])
+    raw = payload.get("raw_response")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        if isinstance(parsed, dict) and parsed.get("id"):
+            return str(parsed["id"])
+    return None
+
+
+def _load_ground_truth(run_dir: Path) -> dict[int, dict[str, Any]] | None:
+    path = run_dir / "ground_truth.json"
+    if not path.is_file():
+        return None
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    out: dict[int, dict[str, Any]] = {}
+    if isinstance(raw, dict) and isinstance(raw.get("layers"), dict):
+        for k, val in raw["layers"].items():
+            if isinstance(val, dict) and val.get("defect_class"):
+                out[int(k)] = {
+                    "layer": int(k),
+                    "defect_class": str(val["defect_class"]),
+                    "region": val.get("region"),
+                }
+    elif isinstance(raw, dict) and isinstance(raw.get("seeded"), list):
+        for item in raw["seeded"]:
+            if isinstance(item, dict) and "layer" in item and item.get("defect_class"):
+                layer = int(item["layer"])
+                out[layer] = {
+                    "layer": layer,
+                    "defect_class": str(item["defect_class"]),
+                    "region": item.get("region"),
+                }
+    return out
+
+
+def _resolve_png_path(run_dir: Path, layer: int) -> Path | None:
+    frame_path = run_dir / "frames" / f"{layer}.png"
+    if not frame_path.is_file():
+        return None
+    try:
+        with open(frame_path, "rb") as handle:
+            header = handle.read(len(_PNG_MAGIC))
+        if header == _PNG_MAGIC:
+            return frame_path
+    except OSError:
+        return None
+    return None
+
+
+def _run_has_recorded_frames(
+    run_dir: Path, summary_payload: dict[str, Any] | None = None
+) -> bool:
+    if summary_payload is not None and isinstance(
+        summary_payload.get("frames_recorded"), bool
+    ):
+        if not summary_payload["frames_recorded"]:
+            return False
+    frames_dir = run_dir / "frames"
+    if not frames_dir.is_dir():
+        return False
+    for entry in frames_dir.glob("*.png"):
+        try:
+            with open(entry, "rb") as handle:
+                if handle.read(len(_PNG_MAGIC)) == _PNG_MAGIC:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _extract_outcome(
+    records: list[dict[str, Any]], summary_payload: dict[str, Any] | None
+) -> str | None:
+    if not records:
+        return None
+    if summary_payload is not None:
+        if summary_payload.get("safety_flags"):
+            return "safety_flag"
+        if (summary_payload.get("human_flags") or 0) > 0:
+            return "human_flagged"
+        return "completed"
+    if any(r.get("event") == "human_flagged" for r in records):
+        return "human_flagged"
+    return "incomplete"
+
+
+def _summarize_run(run_dir: Path) -> dict[str, Any]:
+    records = _read_audit(run_dir / "audit.jsonl")
+    run_id = run_dir.name
+    started_at = records[0].get("ts") if records else None
+    mode = records[0].get("mode") if records else None
+
+    summary_payload: dict[str, Any] | None = None
+    captured_layers: set[int] = set()
+    defects: set[str] = set()
+
+    for rec in records:
+        ev = rec.get("event")
+        payload = rec.get("payload") or {}
+        if ev == "layer_captured" and rec.get("layer") is not None:
+            captured_layers.add(int(rec["layer"]))
+        elif ev == "vision_result":
+            report = payload.get("report") or {}
+            primary = report.get("primary_class") if payload.get("parse_ok") else None
+            if primary and primary != "clean":
+                defects.add(str(primary))
+        elif ev == "run_finished":
+            summary_payload = payload
+
+    if summary_payload and isinstance(summary_payload.get("layers_inspected"), list):
+        layer_count = len(summary_payload["layers_inspected"])
+    else:
+        layer_count = len(captured_layers)
+
+    planner_source = (
+        summary_payload.get("planner_source") if summary_payload else None
+    )
+    planner_model = (
+        summary_payload.get("planner_model") if summary_payload else None
+    )
+    vision_model = (
+        summary_payload.get("vision_model") if summary_payload else None
+    )
+    for rec in records:
+        ev = rec.get("event")
+        payload = rec.get("payload") or {}
+        if ev == "vision_result" and vision_model is None:
+            vmodel = payload.get("model") or rec.get("model")
+            if vmodel:
+                vision_model = str(vmodel)
+        elif ev == "plan_proposed":
+            pmodel = payload.get("model") or rec.get("model")
+            if planner_model is None and pmodel:
+                planner_model = str(pmodel)
+            if planner_source is None:
+                if payload.get("source"):
+                    planner_source = str(payload["source"])
+                elif pmodel == "canned":
+                    planner_source = "scripted"
+                elif pmodel:
+                    planner_source = "remote"
+
+    return {
+        "run_id": run_id,
+        "started_at": started_at,
+        "mode": mode,
+        "software_loop": mode == "software_loop"
+        or bool(summary_payload and summary_payload.get("software_loop")),
+        "no_printer": mode in ("mock", "software_loop")
+        or bool(summary_payload and summary_payload.get("no_printer")),
+        "vision_source": (
+            summary_payload.get("vision_source") if summary_payload else None
+        ),
+        "vision_model": vision_model,
+        "planner_source": planner_source,
+        "planner_model": planner_model,
+        "layer_count": layer_count,
+        "defect_classes": sorted(defects),
+        "final_outcome": _extract_outcome(records, summary_payload),
+        "frames_recorded": _run_has_recorded_frames(run_dir, summary_payload),
+        "has_ground_truth": (run_dir / "ground_truth.json").is_file(),
+    }
+
+
+def list_runs(runs_dir: Path) -> list[dict[str, Any]]:
+    """List every recorded run under `runs_dir`, newest first."""
+    if not runs_dir.is_dir():
+        return []
+    summaries: list[dict[str, Any]] = []
+    for entry in runs_dir.iterdir():
+        if entry.is_dir() and (entry / "audit.jsonl").is_file():
+            summaries.append(_summarize_run(entry))
+    summaries.sort(
+        key=lambda item: (item.get("started_at") or "", item["run_id"]),
+        reverse=True,
+    )
+    return summaries
+
+
+def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
+    """Assemble full per-layer state for one recorded run."""
+    run_dir = _validate_run_dir(runs_dir, run_id)
+    records = _read_audit(run_dir / "audit.jsonl")
+    summary_info = _summarize_run(run_dir)
+    gt = _load_ground_truth(run_dir)
+
+    summary_payload: dict[str, Any] | None = None
+    layers_map: dict[int, dict[str, Any]] = {}
+
+    def ensure_layer(layer_num: int) -> dict[str, Any]:
+        if layer_num not in layers_map:
+            layers_map[layer_num] = {
+                "layer": layer_num,
+                "captured_at": None,
+                "frame": None,
+                "vision": None,
+                "gate": None,
+                "guard": None,
+                "plan": None,
+                "command_sent": None,
+                "execution": None,
+                "verifier": None,
+                "printer_state": None,
+                "decision": None,
+                "human_flag": None,
+                "ground_truth": gt.get(layer_num) if gt else None,
+            }
+        return layers_map[layer_num]
+
+    for rec in records:
+        ev = rec.get("event")
+        payload = rec.get("payload") or {}
+        if ev == "run_finished":
+            summary_payload = payload
+            continue
+        layer_val = rec.get("layer")
+        if layer_val is None:
+            continue
+        layer_num = int(layer_val)
+        slot = ensure_layer(layer_num)
+
+        if ev == "layer_captured":
+            slot["captured_at"] = payload.get("captured_at") or rec.get("ts")
+            slot["printer_state"] = payload.get("state")
+            top_meta = (payload.get("images") or {}).get("top") or {}
+            png_path = _resolve_png_path(run_dir, layer_num)
+            if png_path is not None:
+                size = png_path.stat().st_size
+                slot["frame"] = {
+                    "url": f"/api/runs/{run_id}/frames/{layer_num}.png",
+                    "available": True,
+                    "status": "present",
+                    "source": top_meta.get("source"),
+                    "bytes": size,
+                    "sha256": top_meta.get("sha256"),
+                }
+            else:
+                slot["frame"] = {
+                    "url": None,
+                    "available": False,
+                    "status": "not_recorded",
+                    "source": top_meta.get("source"),
+                    "bytes": 0,
+                    "sha256": None,
+                }
+        elif ev == "llm_exchange" and rec.get("stage") == "vision":
+            call_id = _extract_exchange_call_id(payload)
+            if call_id:
+                slot["_last_vision_call_id"] = call_id
+        elif ev == "vision_result":
+            report = payload.get("report") or {}
+            source = payload.get("source")
+            if source is None:
+                model_val = payload.get("model") or rec.get("model")
+                if model_val == "canned":
+                    source = "scripted"
+            call_id = payload.get("call_id") or slot.pop("_last_vision_call_id", None)
+            slot["vision"] = {
+                "model": payload.get("model") or rec.get("model"),
+                "parse_ok": payload.get("parse_ok"),
+                "parse_error": payload.get("parse_error"),
+                "failure_reason": payload.get("failure_reason"),
+                "latency_ms": payload.get("latency_ms"),
+                "source": source,
+                "status": payload.get("status")
+                or ("ok" if payload.get("parse_ok") else "vision_unparseable"),
+                "prompt": payload.get("prompt"),
+                "prompt_hash": payload.get("prompt_hash"),
+                "job_context": _infer_job_context(payload),
+                "call_id": call_id,
+                "called_at": rec.get("ts"),
+                "error": payload.get("error") or payload.get("parse_error"),
+                "report": report,
+                "defect_class": (
+                    report.get("primary_class") if payload.get("parse_ok") else None
+                ),
+                "region": report.get("region") if payload.get("parse_ok") else None,
+                "severity": report.get("severity") if payload.get("parse_ok") else None,
+                "confidence": (
+                    report.get("confidence") if payload.get("parse_ok") else None
+                ),
+            }
+        elif ev == "gate_verdict":
+            slot["gate"] = payload
+        elif ev in ("guard_blocked", "guard_passed"):
+            slot["guard"] = {**payload, "event": ev}
+        elif ev == "plan_proposed":
+            pmodel = payload.get("model") or rec.get("model")
+            psource = payload.get("source")
+            if psource is None:
+                psource = "scripted" if pmodel == "canned" else ("remote" if pmodel else None)
+            slot["plan"] = {
+                "plan_id": payload.get("plan_id"),
+                "decision": payload.get("decision"),
+                "commands": payload.get("commands"),
+                "rationale": payload.get("rationale"),
+                "fix_layer": payload.get("fix_layer"),
+                "model": pmodel,
+                "source": psource,
+                "prompt": payload.get("prompt"),
+                "prompt_hash": payload.get("prompt_hash"),
+                "call_id": payload.get("call_id"),
+                "allowed": None,
+                "failed_rule": None,
+                "failed_reason": None,
+            }
+        elif ev in ("command_validated", "command_rejected"):
+            if slot["plan"] is None:
+                slot["plan"] = {
+                    "plan_id": payload.get("plan_id"),
+                    "decision": None,
+                    "commands": None,
+                    "rationale": None,
+                    "fix_layer": None,
+                    "model": None,
+                }
+            slot["plan"]["allowed"] = payload.get("allowed")
+            slot["plan"]["failed_rule"] = payload.get("failed_rule")
+            slot["plan"]["failed_reason"] = payload.get("failed_reason")
+        elif ev == "command_sent":
+            exe = slot["execution"] or {
+                "withheld": False,
+                "sent": [],
+                "withheld_commands": [],
+            }
+            cmd = payload.get("command")
+            if cmd is not None:
+                exe["sent"].append(cmd)
+            slot["execution"] = exe
+            slot["command_sent"] = list(exe["sent"])
+        elif ev == "command_withheld":
+            exe = slot["execution"] or {
+                "withheld": True,
+                "sent": [],
+                "withheld_commands": [],
+            }
+            exe["withheld"] = True
+            exe["withheld_commands"] = list(payload.get("commands") or [])
+            slot["execution"] = exe
+            slot["command_sent"] = None
+        elif ev == "fix_verified":
+            slot["verifier"] = {
+                "plan_id": payload.get("plan_id"),
+                "before_layer": payload.get("before_layer"),
+                "after_layer": payload.get("after_layer"),
+                "verdict": payload.get("verdict"),
+                "classification": payload.get("verdict"),
+                "score": payload.get("score"),
+                "tolerance_used": payload.get("tolerance_used"),
+                "reason": payload.get("reason"),
+                "defect_class": payload.get("defect_class"),
+                "region": payload.get("region"),
+            }
+        elif ev == "supervisor_decision":
+            slot["decision"] = payload
+        elif ev == "human_flagged":
+            slot["human_flag"] = payload
+
+    ordered_layers = [layers_map[k] for k in sorted(layers_map)]
+    return {
+        **summary_info,
+        "ground_truth": (
+            {"layers": {str(k): v for k, v in sorted(gt.items())}}
+            if gt is not None
+            else None
+        ),
+        "summary": summary_payload,
+        "layers": ordered_layers,
+    }
+
+
+def read_frame_png(runs_dir: Path, run_id: str, layer: int) -> bytes:
+    """Return raw recorded PNG bytes verbatim for one layer, or raise FrameNotRecorded."""
+    run_dir = _validate_run_dir(runs_dir, run_id)
+    png_path = _resolve_png_path(run_dir, layer)
+    if png_path is None:
+        has_frames = _run_has_recorded_frames(run_dir)
+        raise FrameNotRecorded(
+            f"no frame recorded for run {run_id!r} layer {layer} "
+            f"(frames_recorded={str(has_frames).lower()})",
+            frames_recorded=has_frames,
+        )
+    return png_path.read_bytes()
+
+
+def compute_accuracy(runs_dir: Path) -> dict[str, Any]:
+    """Compute per-defect-class detection rate and latency from explicit ground truth."""
+    if not runs_dir.is_dir():
+        return {
+            "has_ground_truth": False,
+            "runs_total": 0,
+            "runs_with_ground_truth": 0,
+            "classes": [],
+        }
+
+    run_dirs = [
+        entry
+        for entry in runs_dir.iterdir()
+        if entry.is_dir() and (entry / "audit.jsonl").is_file()
+    ]
+    runs_with_gt = 0
+    per_class: dict[str, dict[str, Any]] = {}
+
+    for run_dir in run_dirs:
+        gt = _load_ground_truth(run_dir)
+        if not gt:
+            continue
+        runs_with_gt += 1
+        records = _read_audit(run_dir / "audit.jsonl")
+        vision_by_layer: dict[int, dict[str, Any]] = {}
+        for rec in records:
+            if rec.get("event") == "vision_result" and rec.get("layer") is not None:
+                vision_by_layer[int(rec["layer"])] = rec.get("payload") or {}
+
+        for layer, truth in gt.items():
+            defect_class = str(truth["defect_class"])
+            bucket = per_class.setdefault(
+                defect_class,
+                {
+                    "defect_class": defect_class,
+                    "runs": set(),
+                    "seeded_count": 0,
+                    "detected_count": 0,
+                    "latencies_ms": [],
+                },
+            )
+            bucket["runs"].add(run_dir.name)
+            bucket["seeded_count"] += 1
+
+            vis = vision_by_layer.get(layer)
+            if vis is None:
+                continue
+            lat = vis.get("latency_ms")
+            if isinstance(lat, (int, float)):
+                bucket["latencies_ms"].append(float(lat))
+            report = vis.get("report") or {}
+            if vis.get("parse_ok") and report.get("primary_class") == defect_class:
+                bucket["detected_count"] += 1
+
+    classes_out: list[dict[str, Any]] = []
+    for defect_class in sorted(per_class):
+        b = per_class[defect_class]
+        seeded = b["seeded_count"]
+        detected = b["detected_count"]
+        lats = sorted(b["latencies_ms"])
+        if lats:
+            p95_idx = min(len(lats) - 1, int(round(0.95 * (len(lats) - 1))))
+            avg_lat: float | None = round(sum(lats) / len(lats), 2)
+            min_lat: float | None = lats[0]
+            max_lat: float | None = lats[-1]
+            p95_lat: float | None = lats[p95_idx]
+        else:
+            avg_lat = min_lat = max_lat = p95_lat = None
+        classes_out.append(
+            {
+                "defect_class": defect_class,
+                "runs_count": len(b["runs"]),
+                "seeded_count": seeded,
+                "detected_count": detected,
+                "detection_rate": (detected / seeded) if seeded else None,
+                "avg_latency_ms": avg_lat,
+                "min_latency_ms": min_lat,
+                "max_latency_ms": max_lat,
+                "p95_latency_ms": p95_lat,
+                "latency_samples": len(lats),
+            }
+        )
+
+    return {
+        "has_ground_truth": runs_with_gt > 0,
+        "runs_total": len(run_dirs),
+        "runs_with_ground_truth": runs_with_gt,
+        "classes": classes_out,
+    }
+
+
+def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
+    """Create a read-only HTTP request handler bound to `runs_dir`."""
+    resolved_runs = Path(runs_dir)
+
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_png(self, data: bytes) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+
+            if _RUNS_LIST_RE.match(path):
+                self._send_json(200, {"runs": list_runs(resolved_runs)})
+                return
+
+            if _ACCURACY_RE.match(path):
+                self._send_json(200, compute_accuracy(resolved_runs))
+                return
+
+            frame_match = _RUN_FRAME_RE.match(path)
+            if frame_match:
+                run_id, layer_str = frame_match.group(1), frame_match.group(2)
+                try:
+                    png = read_frame_png(resolved_runs, run_id, int(layer_str))
+                except FrameNotRecorded as exc:
+                    self._send_json(
+                        404,
+                        {
+                            "error": "frame_not_recorded",
+                            "detail": str(exc),
+                            "frames_recorded": exc.frames_recorded,
+                        },
+                    )
+                    return
+                except RunNotFound as exc:
+                    self._send_json(404, {"error": "not_found", "detail": str(exc)})
+                    return
+                self._send_png(png)
+                return
+
+            detail_match = _RUN_DETAIL_RE.match(path)
+            if detail_match:
+                run_id = detail_match.group(1)
+                try:
+                    detail = get_run_detail(resolved_runs, run_id)
+                except RunNotFound as exc:
+                    self._send_json(404, {"error": "not_found", "detail": str(exc)})
+                    return
+                self._send_json(200, detail)
+                return
+
+            self._send_json(404, {"error": "not_found", "detail": f"no route for {path}"})
+
+        def _reject_write(self) -> None:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len:
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    self.rfile.read(min(length, 1024 * 1024))
+            self._send_json(
+                405, {"error": "method_not_allowed", "detail": "read-only API"}
+            )
+
+        do_POST = _reject_write  # noqa: N815
+        do_PUT = _reject_write  # noqa: N815
+        do_PATCH = _reject_write  # noqa: N815
+        do_DELETE = _reject_write  # noqa: N815
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    return DashboardHandler
+
+
+def create_server(
+    runs_dir: str | Path = "runs", *, port: int = 8765
+) -> ThreadingHTTPServer:
+    """Bind the read-only dashboard API strictly to 127.0.0.1."""
+    return ThreadingHTTPServer(("127.0.0.1", port), make_handler(Path(runs_dir)))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gbac.api",
+        description="Read-only local API over recorded GBAC runs (127.0.0.1 only).",
+    )
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    server = create_server(args.runs_dir, port=args.port)
+    host, actual_port = server.server_address
+    print(f"GBAC read-only API listening on http://{host}:{actual_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

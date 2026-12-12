@@ -1,0 +1,432 @@
+{
+  "default": {
+    "assessable": true,
+    "primary_class": "clean",
+    "also_visible": [],
+    "severity": "none",
+    "confidence": "high",
+    "region": "full",
+    "location": "whole part",
+    "evidence": [
+      "commanded extrusion flow is at nominal width across the part"
+    ],
+    "hypotheses": [],
+    "temporal": "unknown",
+    "image_limits": [],
+    "summary": "Top surface is intact at nominal extrusion flow."
+  },
+  "by_layer": {
+    "1": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "2": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "3": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "4": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "5": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "6": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "7": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "8": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "9": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "10": {
+      "assessable": true,
+      "primary_class": "clean",
+      "also_visible": [],
+      "severity": "none",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 1.00x nominal flow (0.450mm effective width)"
+      ],
+      "hypotheses": [],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Top surface is intact at 100% nominal flow across all 71 paths."
+    },
+    "11": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "12": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "13": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "14": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "15": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "16": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "17": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "18": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "19": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "20": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "21": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "22": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "23": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    },
+    "24": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "moderate",
+      "confidence": "high",
+      "region": "full",
+      "location": "whole part",
+      "evidence": [
+        "all 71/71 paths at 0.70x flow (0.315mm effective vs 0.450mm nominal)"
+      ],
+      "hypotheses": [
+        "commanded extrusion flow dropped uniformly across the whole layer"
+      ],
+      "temporal": "unknown",
+      "image_limits": [],
+      "summary": "Whole part shows uniform under-extrusion at 70% flow across all 71 paths."
+    }
+  }
+}

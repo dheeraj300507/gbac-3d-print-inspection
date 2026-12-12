@@ -1,0 +1,36 @@
+{
+  "default": {
+    "decision": "wait",
+    "diagnosis": "no fixable defect on this layer",
+    "commands": [],
+    "rationale": "nothing to change on a clean layer",
+    "needs_human": false,
+    "expected_effect": "none"
+  },
+  "by_layer": {
+    "15": {
+      "decision": "plan",
+      "diagnosis": "whole part shows uniform line gaps at 70% extrusion ratio, consistent with under-extrusion",
+      "commands": ["M221 S105"],
+      "rationale": "one small flow step is the least invasive correction for uniform under-extrusion",
+      "needs_human": false,
+      "expected_effect": "gaps close within two to three layers as flow rises"
+    },
+    "20": {
+      "decision": "plan",
+      "diagnosis": "whole part shows uniform line gaps at 70% extrusion ratio, consistent with under-extrusion",
+      "commands": ["M221 S105"],
+      "rationale": "one small flow step is the least invasive correction for uniform under-extrusion",
+      "needs_human": false,
+      "expected_effect": "gaps close within two to three layers as flow rises"
+    }
+  },
+  "replan": {
+    "decision": "plan",
+    "diagnosis": "same defect, second attempt at a smaller step",
+    "commands": ["M221 S103"],
+    "rationale": "the first proposal was refused, so take a smaller step",
+    "needs_human": false,
+    "expected_effect": "gaps narrow slightly"
+  }
+}

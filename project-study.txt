@@ -1,0 +1,643 @@
+This file is updated at the end of every phase, before reporting. If the header phase count is behind the code, the file is out of date.
+
+# GBAC Engineering Study Guide
+
+Last updated: 2026-12-12 | Phases: 19 (0, 1, 1.5, 2, 3, 3.5, 4, 5, 6, 7 Part 2, 7.5, 8, 9, 10, 11, 12B, 13B, 14, 15) | Tests: 207 passed
+A closed-loop defect-detection and bounded-correction pipeline for an Elegoo Neptune 4 class Klipper FDM printer.
+
+## For the assistant reading this
+
+Act as an engineering interviewer and tutor walking the builder through how this project was constructed. Take the phases in order from Phase 0 to Phase 15. For each phase, ask the three questions at the end of that entry one at a time, wait for the learner's answer, and do not reveal answers in advance. After each answer, compare it directly against the decision, reasoning, and implementation recorded in that entry: state what the learner got right, state what they missed, and only move to the next question or phase once those gaps are covered. If the learner asks how a piece works in code, walk through the files, classes, and functions listed in "How it works, in the code" in the exact order given.
+
+## The system in thirty seconds
+
+On chosen inspection layers during an FDM print, the pipeline captures a top-down frame and reads live printer state from Moonraker, resumes the print pause immediately so model latency is paid while the next layer prints, and sends the frame to a schema-locked vision model. A deterministic code gate filters out unparseable, unassessable, low-confidence, or non-fixable defects before anything reaches a planner model, which may propose a single allowlisted command that a pure-code validator checks all-or-nothing against a numeric safety envelope and a job-wide repeat guard. Approved commands go to Moonraker (or to a withheld proposal log in `dryrun`), and at a later verification layer the comparer scores the repaired zone and records the outcome in SQLite, rolling back and flagging a human if the fix failed or could not be judged.
+
+| Stage | Node | Authority | What it does |
+|---|---|---|---|
+| 1 | Capture | Code | Snapshots the top frame and reads `PrinterState` from Moonraker |
+| 2 | Vision | VLM | Classifies surface defect against `vision_report.schema.json` with 1 repair retry |
+| 3 | Gate | Code | Checks `parse_ok`, `assessable`, `confidence`, `pending_rollback`, and `fixable_classes` |
+| 4 | Info | Code | Builds `PlannerContext` with live state, job metadata, bounds, and capped history |
+| 5 | Planner | LLM | Proposes 1 allowlisted command + rationale (or `wait`/`escalate_human`) |
+| 6 | Validator | Code | Enforces allowlist, numeric envelope, cycle cap, and `repeated_fix` guard |
+| 7 | Executor | Code | Sends validator-approved commands (`live`/`mock`) or withholds to `proposed.jsonl` (`dryrun`) |
+| 8 | Verifier | Code | Compares defect vs fix frame via `delta_roughness` against per-region tolerance |
+| 9 | Supervisor | Code | Routes next state, rolls back failed fixes, flags humans, writes JSONL audit + SQLite |
+
+## What is built and what is not
+
+| Component | State | File(s) |
+|---|---|---|
+| JSON contracts (frozen schemas + validator wrapper) | built | `gbac/schemas/*.schema.json`, `gbac/contracts.py` |
+| Safety envelope loader & action menu | built | `configs/envelope.json`, `gbac/envelope.py` |
+| Runtime configuration & `.env` loader | built | `gbac/config.py`, `.env.example` |
+| Append-only JSONL audit log | built | `gbac/audit.py` |
+| Moonraker HTTP client & in-process mock transport | built (mock is test stub) | `gbac/moonraker.py`, `gbac/mock_transport.py` |
+| Frame capture & frame sources (replay, HTTP, raster, none) | built (no live camera tested) | `gbac/capture.py` |
+| Stdlib OpenAI-compatible HTTP client | built (tested against local `http.server`) | `gbac/llm.py` |
+| Vision node (`VisionSource`: `ScriptedVision`, `NoVision`, `RemoteVision`) | built (smoke-checked unconfigured without live keys) | `gbac/vision.py` |
+| Gate & Supervisor deterministic state routing | built | `gbac/gate.py`, `gbac/supervisor.py` |
+| Info context builder & bounded history reader | built | `gbac/info.py` |
+| Planner node (`CannedPlanner` + `HttpPlanner` allowlist check) | built | `gbac/planner.py` |
+| Pure-code command validator & `repeated_fix` guard | built | `gbac/validator.py` |
+| Executor & inverse rollback command builder | built | `gbac/executor.py` |
+| Frame comparer (`delta_roughness`), `DifferenceVerifier`, `ScriptedVerifier` | built | `gbac/verifier.py` |
+| Synthetic & flow-sweep calibration harness | built | `gbac/calibrate.py` |
+| 8x supersampled flow-modulated G-code rasterizer | built | `gbac/rasterizer.py` |
+| Versioned SQLite repair history store | built | `gbac/history.py` |
+| Closed-loop state machine & CLI | built | `gbac/pipeline.py`, `gbac/cli.py`, `gbac/__main__.py` |
+| WebSocket layer-change subscriber (`printer.objects.subscribe`) | not started | — |
+| Slicer park macro / G-code layer-change generator | not started | — |
+| Live GPU vLLM serving integration & real-camera calibration | stubbed / unverified | `gbac/llm.py`, `gbac/config.py` |
+| Computed ground-truth & fixture generator | built | `gbac/ground_truth.py`, `fixtures/canned_vision.json` |
+| Read-only local dashboard API | built (serves verbatim PNGs from `runs/{id}/frames/` + computed `/api/accuracy`) | `gbac/api.py` |
+| Interactive workstation UI & synchronized 3D twin | built and styled under Phase 9 warm visual system (`USE_FAKE_DATA = false`) | `dashboard/src/styles/tokens.css`, `dashboard/src/App.jsx`, `dashboard/src/components/` |
+
+Not proven yet: `HttpPlanner` against a real GPU vLLM endpoint; `RemoteVision` accuracy on real camera photographs (as opposed to monochrome G-code rasters); Moonraker timing and pause durations measured in Klipper `print_time` against the `virtual-klipper` container; real camera frames with sensor noise, focus blur, and lighting variation; the provisional `PROVISIONAL_VERIFY_TOLERANCE` 3-step per-region mapping on real frames; and the proposed numeric limits in `configs/envelope.json` (which are marked PROPOSED and require technician sign-off before `live` mode).
+
+## Glossary
+
+- **Klipper / Moonraker**: Klipper is the printer firmware running host-side kinematics and one unified toolhead move queue; Moonraker is its HTTP/WebSocket API.
+- **print_time**: Klipper's deterministic toolhead motion clock. Pause overhead must be measured in `print_time` rather than wall clock so queue stalls and idle-timeout risks are accurate.
+- **M221 / M220 / M104 / SET_GCODE_OFFSET**: The four allowlisted command families. `M221 S<n>` sets absolute flow percentage; `M220 S<n>` sets absolute speed percentage; `M104 S<n>` sets hotend target temperature; `SET_GCODE_OFFSET` shifts Z via absolute `Z=` or relative `Z_ADJUST=`.
+- **Safety envelope**: The hard numeric bounds in `configs/envelope.json` (flow 90-110%, speed 80-110%, hotend +/-15 C of job target capped at 260 C, Z 0.05 mm/step and 0.2 mm total, max 2 commands per cycle). Status is PROPOSED, not approved.
+- **Allowlist vs blocklist**: An allowlist refuses every command family except the explicitly listed four; a blocklist only blocks known bad commands and fails open on everything else.
+- **Fail-closed**: When data is missing, unparseable, unassessable, or uncalibrated (`tolerance_unset`, `insufficient_material`), the pipeline refuses to act and flags a human rather than guessing success or issuing G-code.
+- **delta_roughness**: Signed change in 3x3 box-smoothed spatial gradient magnitude (`roughness(after) - roughness(before)`) inside one of the six vision zones. Negative means smoother (improved); positive means rougher (worse).
+- **Supersampling + box downsample**: Drawing extrusion paths at 8x resolution (`80 px/mm`) with integer widths and averaging 8x8 blocks back to `10 px/mm` so sub-pixel flow changes vary smoothly instead of jumping on `round()`.
+- **Provisional tolerance**: Any threshold derived from synthetic frames or noiseless G-code rasters rather than real camera frames; invalidated immediately by real camera noise or scale/bbox changes.
+- **Repeated-fix guard**: Validator rule `"repeated_fix"` blocking any action that already failed (`worse` or `no_change`) for the same `(job_id, defect_class, region)` within the current print job.
+
+---
+
+## Phase 0 — Mock baseline, contracts, validator, and safety envelope
+
+**What we built**
+We assembled the 40-file starter pipeline end to end so the closed loop runs with no GPU, camera, or printer using canned JSON fixtures and an in-memory Klipper readback stub. Every node communicates through frozen JSON contracts, and only commands approved by a pure-code validator can reach the executor.
+
+**Why it exists**
+Without deterministic contracts, a pure-code envelope gate, and an append-only audit log in place first, an LLM hallucinating an unknown G-code (`M84`, `G28`, `M600`) or an out-of-range temperature could reach the printer, or a silent model parse failure could be misread as a clean layer and auto-resumed.
+
+**How it works, in the code**
+1. `gbac/schemas/*.schema.json` and `gbac/contracts.py` (`load_schema`, `validate`, `check`) enforce `Draft202012Validator` checks on vision reports, fix plans, and validation verdicts.
+2. `gbac/envelope.py` (`Envelope.from_dict`, `Envelope.load`, `Envelope.allowed_actions`) loads `configs/envelope.json` without hardcoding limits.
+3. `gbac/capture.py` (`CaptureNode.capture`, `DirectoryFrameSource`, `HttpFrameSource`, `PlaceholderFrameSource`) captures the top frame and reads `PrinterState` via `gbac/moonraker.py` (`MoonrakerClient`, `HttpTransport`) or `gbac/mock_transport.py` (`MockTransport`).
+4. `gbac/gate.py` (`evaluate`) checks `parse_ok`, `assessable`, `confidence != "low"`, `pending_rollback`, and `fixable_classes` in strict order.
+5. `gbac/validator.py` (`parse_command`, `check_command`, `validate_commands`, `validate_plan`) enforces `RULES` all-or-nothing with zero clamping.
+6. `gbac/executor.py` (`Executor.execute`, `inverse_command`) sends approved commands (or writes `proposed.jsonl` in `dryrun`) and reads back state from Moonraker.
+7. `gbac/supervisor.py` (`decide_after_gate`, `decide_after_validation`, `decide_after_verify`) and `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.inspect`, `Pipeline.run`) drive the cycle and write records to `gbac/audit.py` (`AuditLog`).
+
+**The decision we made and the alternative we rejected**
+We chose to make the validator refuse plans all-or-nothing with no clamping and to drop `action` and `first_layer_issue` rather than keeping prose-level aliases or clamping out-of-range values into bounds. Clamping hides planner mistakes instead of forcing a clean replan or escalation, and keeping schema-incompatible field names creates dead branches that a schema-locked model can never emit.
+
+**The skill**
+Contract-first systems architecture and fail-closed safety-envelope enforcement.
+
+**Three questions to answer**
+1. Why does `gbac/gate.py` evaluate `assessable` before `primary_class`, and what bug would occur if those two checks were swapped?
+2. Why does `gbac/validator.py` refuse an entire plan all-or-nothing instead of clamping `M104 S300` to `220` or executing only the valid first command?
+3. Why did we keep `images.front` as `not_configured` in `CaptureNode` instead of deleting the key for a single-camera setup?
+
+---
+
+## Phase 1 — Real HTTP model foundation and error isolation
+
+**What we built**
+We replaced the placeholder HTTP assumptions in `gbac/llm.py`, `gbac/config.py`, `gbac/vision.py`, `gbac/planner.py`, and `gbac/pipeline.py` so `HttpVision` and `HttpPlanner` read per-node credentials and 20s timeouts from `.env` and speak OpenAI-compatible `/v1/chat/completions`. Typed errors isolate parse, schema, HTTP, and timeout failures so the pipeline turns them into `assessable: false` or a human escalation while `--mode mock` stays on canned fixtures.
+
+**Why it exists**
+Previously `.env` was not parsed by `gbac/config.py`, `HttpVision` and `HttpPlanner` shared a single `LLM_BASE_URL` with a 120s timeout and no API key support, and `Pipeline._plan_and_apply` had no exception guard around `self.planner.plan(...)`, meaning any malformed reply or network timeout crashed the entire control loop.
+
+**How it works, in the code**
+1. `gbac/config.py` (`load_dotenv`, `ModelConfig`, `from_env`) parses `.env` without mutating `os.environ` and builds separate `vision` and `planner` `ModelConfig` objects (`VISION_BASE_URL`, `VISION_MODEL`, `VISION_API_KEY`, `VISION_TIMEOUT_S=20.0`, and `PLANNER_*` equivalents, omitting the `Authorization` header when the API key is empty).
+2. `gbac/llm.py` (`LLMClient.chat_json`, `LLMTimeoutError`, `LLMHttpError`, `LLMParseError`, `LLMSchemaError`) sends `temperature=0.0`, `max_tokens`, and `response_format: json_schema` with a single HTTP 400/422 fallback to `json_object` plus local `Draft202012Validator` checking.
+3. `gbac/vision.py` (`HttpVision.from_config`, `HttpVision.from_env`, `HttpVision.analyse`) catches `(LLMError, ContractError)` into `VisionResult(parse_ok=False)` (`assessable == False`).
+4. `gbac/planner.py` (`HttpPlanner.from_config`, `HttpPlanner.from_env`, `HttpPlanner.plan`) validates replies against `fix_plan.schema.json`.
+5. `gbac/pipeline.py` (`Pipeline.build`, `Pipeline._analyse_vision`, `Pipeline._plan_and_apply`) pins `mode == "mock"` to `CannedVision`/`CannedPlanner` and catches `(LLMError, ContractError)` around planner calls to record `Decision(next="human", reason_code="uncertain_escalate", ...)`.
+
+**The decision we made and the alternative we rejected**
+We chose to split vision and planner endpoint configuration in `ModelConfig` with a 20s timeout and typed exceptions raised out of `LLMClient` instead of using one global `LLM_BASE_URL` or retrying timeouts inside the HTTP client. A VLM and a text planner often run on different servers with independent keys, and an unguarded retry loop on a hung endpoint stalls the run loop instead of escalating to an operator.
+
+**The skill**
+Resilient external-service integration with typed failure boundaries and mock/live parity.
+
+**Three questions to answer**
+1. Why must `--mode mock` in `Pipeline.build` ignore `VISION_BASE_URL` and `PLANNER_BASE_URL` even when `.env` sets them?
+2. What breaks if `LLMClient` catches a timeout and retries automatically inside a loop instead of raising a typed timeout error?
+3. Why did we parse `.env` into a temporary dict in `load_dotenv` with `os.environ` taking precedence rather than mutating `os.environ` directly?
+
+---
+
+## Phase 1.5 — Fail-closed verifier selection and target-relative hotend bounds
+
+**What we built**
+We fixed two mechanical defects before adding image processing: `Pipeline.build` now selects `ScriptedVerifier("better")` only in `mock` mode, and `Envelope.allowed_actions` now accepts the job's hotend target temperature so the menu offered to the planner matches what the validator allows.
+
+**Why it exists**
+In the starter repo, `Pipeline.build` defaulted to `ScriptedVerifier("better")` whenever `verify_tolerance` was `None` in any mode—causing a live or dry-run job with no tolerance to falsely declare every fix successful—and `allowed_actions()` offered `245–260 C`, which `gbac/validator.py` refused 100% of the time on a `205 C` PLA job.
+
+**How it works, in the code**
+1. `gbac/pipeline.py` (`Pipeline.build`) selects `ScriptedVerifier("better")` only when `config.mode == "mock"` and uses `DifferenceVerifier(tolerance=config.verify_tolerance)` otherwise.
+2. `gbac/envelope.py` (`Envelope.allowed_actions`) accepts `hotend_target_c: float | None = None` and computes `min(hotend_target_c - self.hotend_max_delta_c, self.hotend_max_abs_c)` through `min(hotend_target_c + self.hotend_max_delta_c, self.hotend_max_abs_c)`.
+3. `gbac/pipeline.py` (`Pipeline._plan_and_apply`) refreshes `context["allowed_actions"] = self.envelope.allowed_actions(self.config.job.hotend_target_c)` before calling the planner.
+
+**The decision we made and the alternative we rejected**
+We chose to parameterize `Envelope.allowed_actions(hotend_target_c)` and override `context["allowed_actions"]` in `Pipeline._plan_and_apply` rather than altering the validator's delta rule or hardcoding PLA temperatures in `configs/envelope.json`. Keeping the validator's relative rule untouched preserves safety across materials while making the action menu dynamically valid at any job target.
+
+**What went wrong and what it taught**
+Both defects looked innocent in mock runs because `ScriptedVerifier("better")` never read frames and `canned_plan.json` only emitted `M221 S105`, never `M104`. Writing failing tests against non-mock `Pipeline.build` and looping `check_command` over every integer in `allowed_actions(205.0)["bounds"]` exposed both bugs immediately.
+
+**The skill**
+Invariant testing across module boundaries (producer/consumer contract alignment).
+
+**Three questions to answer**
+1. Why did `allowed_actions()` fail on a `205 C` PLA print even though `245–260 C` was computed directly from `configs/envelope.json`?
+2. What would happen in a `dryrun` or `live` print with `verify_tolerance=None` before the Phase 1.5 fix?
+3. Why did we clamp both bounds with `min(..., self.hotend_max_abs_c)` instead of only clamping the upper bound?
+
+---
+
+## Phase 2 — Frame comparer and synthetic calibration harness
+
+**What we built**
+We added `Pillow` and `numpy` to `pyproject.toml`, implemented a localized `delta_roughness` frame comparer across the six 3x3 vision zones in `gbac/verifier.py`, and built `gbac/calibrate.py` to generate synthetic improved, unchanged, and worse frame pairs at multiple noise levels and print their score separation gaps.
+
+**Why it exists**
+Previously `DifferenceVerifier` had no comparer and assumed a non-negative "distance" where `distance <= tolerance` meant `"better"`—which meant an unchanged layer (`before == after`, distance `0`) would have been misclassified as `"better"`, and there was no empirical basis for setting a tolerance.
+
+**How it works, in the code**
+1. `gbac/verifier.py` (`REGIONS`, `region_slice`, `_region_roughness`, `compare_frames`, `CompareScore`) slices the frame on a 3x3 grid (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, or `full`), applies a 3x3 box average to damp single-pixel sensor noise, computes mean absolute spatial gradient (`0.5 * (mean(|dx|) + mean(|dy|))`), and returns `CompareScore(score=roughness(after) - roughness(before), metric="delta_roughness")` with no embedded threshold.
+2. `gbac/verifier.py` (`DifferenceVerifier.verify`) returns `"inconclusive"` with `reason="tolerance_unset"` whenever `tolerance` is `None`; otherwise classifies `score <= -tolerance` as `"better"`, `score >= tolerance` as `"worse"`, and scores inside `(-tolerance, +tolerance)` as `"inconclusive"`.
+3. `gbac/calibrate.py` (`make_synthetic_frame`, `make_synthetic_pair`, `run_calibration`, `format_report`) evaluates `compare_frames` over 30 pairs per class across noise levels `(0.01, 0.03, 0.06)` and reports the separation band `(0.0006, 0.0339)` in `center` without writing any tolerance.
+
+**The decision we made and the alternative we rejected**
+We chose signed change in box-smoothed gradient roughness (`delta_roughness`) over raw pixel MSE/L2 distance or single-frame absolute roughness. Raw pixel distance flags identical unchanged frames as `0 <= tolerance` (`better`) and breaks on sub-pixel camera jitter, whereas single-frame roughness cannot tell whether a moderate defect improved from severe or worsened from mild; as documented in `compare_frames`, `delta_roughness` cannot detect uniform brightness shifts, smooth geometric shifts without local texture change, or swapping two defects of equal roughness.
+
+**The skill**
+Computer-vision feature selection, metric failure-mode analysis, and threshold-free separation calibration.
+
+**Three questions to answer**
+1. Why did the Phase 1 placeholder rule (`distance <= tolerance -> better`) misclassify an unchanged print, and how does signed `delta_roughness` fix it?
+2. What is the purpose of the 3x3 box filter before taking finite differences in `_region_roughness`, and what happens to fine features as a result?
+3. Name two physical print defects or image changes that `delta_roughness` is mathematically blind to.
+
+---
+
+## Phase 3 — Shape/mode guards, six-region bands, and tolerance configuration
+
+**What we built**
+We added strict frame size and colour-mode guards to `compare_frames`, extended `gbac/calibrate.py` to print one synthetic separation band for each of the six regions, and wired `VERIFY_TOLERANCE` from `.env`/config through `Pipeline.build` and `DifferenceVerifier` while keeping the default unset (`None`) until real-frame evidence existed.
+
+**Why it exists**
+Without shape and mode checks, `numpy` broadcasting or silent PIL conversions could compare an `RGB` frame against an `L` frame or misaligned crops silently; and without per-region bands across all six zones, we could not see whether a single threshold held across corners vs center.
+
+**How it works, in the code**
+1. `gbac/verifier.py` (`_load_frame_with_meta`, `_array_from_pil`, `compare_frames`) captures original `(height, width)` and image mode (`L`, `RGB`, `RGBA`) before grayscale conversion and raises `ValueError` on any size or mode mismatch.
+2. `gbac/calibrate.py` (`ALL_REGIONS`, `run_all_regions`, `format_all_regions_report`) runs `run_calibration` independently for all six zones (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, `full`), reporting symmetric bands of width `~0.0334–0.0336` across all six synthetic zones.
+3. `gbac/config.py` (`from_env`) and `gbac/pipeline.py` (`Pipeline.build`) thread `VERIFY_TOLERANCE` into `DifferenceVerifier`, verified end-to-end with replay frames in `tests/test_pipeline.py`.
+
+**The decision we made and the alternative we rejected**
+We chose to raise `ValueError` on size/mode mismatches rather than auto-resizing or auto-converting mismatched inputs inside `compare_frames`, and we refused to synthesize "real-frame" calibration data locally when no renderer existed in the workspace. Silent resizing hides camera configuration bugs and corrupts spatial scale, and measuring synthetic generator frames as "real-frame" calibration would be circular.
+
+**What went wrong and what it taught**
+We discovered there was no simulator renderer or `.jpg` frame set in the repository (`PlaceholderFrameSource` emits ASCII text bytes), blocking the real-frame calibration step until real G-code or simulator frames were supplied. Reporting the exact gap instead of fabricating a renderer kept our provisional calibration honest.
+
+**The skill**
+Defensive input contracts and distinguishing genuine validation evidence from circular benchmarks.
+
+**Three questions to answer**
+1. Why must `compare_frames` check image mode and dimensions *before* converting both inputs to `"L"` float64 arrays?
+2. Why would testing a metric on frames produced by the same synthetic generator used to design it be circular?
+3. What happens in `Pipeline` if `VERIFY_TOLERANCE` is `None` during a `live` or `dryrun` print?
+
+---
+
+## Phase 3.5 — G-code rasterizer, 8x flow modulation, and per-region tolerance mapping
+
+**What we built**
+We built `gbac/rasterizer.py` to render single-layer G-code extrusion geometry at `10 px/mm` cropped to a job-wide bounding box (`+5 mm` margin, rounded up to a multiple of 3), upgraded it from path-only to 8x supersampled (`80 px/mm`) flow-modulated stroke widths box-downsampled back to `10 px/mm`, and replaced scalar tolerance with a per-region mapping `{region: threshold | None}` in `DifferenceVerifier` and `gbac/config.py`.
+
+**Why it exists**
+A path-only rasterizer rendered `0.70x` and `1.00x` flow identically (`delta_roughness = 0.0`); naive `round()` at `10 px/mm` collapsed `0.90x` flow (`3.6 px`) back to `4 px`; 4x supersampling still produced a quantized `0.015` staircase in `center`; and center vs corner fill density created a 2.6x response ratio (`-0.086` in `center` vs `-0.033` in corners for a 30% deficit) that a single global scalar tolerance could not handle safely.
+
+**How it works, in the code**
+1. `gbac/rasterizer.py` (`parse_gcode`, `ExtrusionSegment`, `render_parsed_layer`, `render_layer`, `RasterFrame`) excludes preamble (`layer == 0`, e.g. the prime line at `Y34`), skips travel/retract moves (`dE <= 0`), computes `flow_ratio = (dE / length_mm) / ((width_mm * height_mm) / FILAMENT_AREA_MM2)`, draws at `SUPERSAMPLE_FACTOR = 8` (`80 px/mm`) with `stroke_px = max(1, int(seg.width_mm * ratio * hi_px_per_mm + 1e-4))` (no `round()`), and box-downsamples via `Image.Resampling.BOX` to `10 px/mm` `"L"` frames carrying `px_per_mm` and `bbox`.
+2. `gbac/verifier.py` (`region_slice`, `DifferenceVerifier`) documents that regions are part-relative for rasterized frames and bed-relative for camera frames, looks up `region` in a mapping `{region: float | None}`, and returns `"inconclusive"` with `insufficient_material:<region>` when a region is mapped to `None` or has flat empty patches (`np.ptp == 0`).
+3. `gbac/config.py` (`parse_tolerance`) and `gbac/cli.py` accept JSON region mappings or scalar floats; `gbac/calibrate.py` (`flow_sweep_by_region`) computes per-region step sizes, `delta_070`, and `3-step` tolerances (still leaving `VERIFY_TOLERANCE` unset during Phase 3.5).
+
+**The decision we made and the alternative we rejected**
+We chose `8x` supersampled box-downsampled stroke widths (derived from commanded `E/mm` rather than `M221`, so the detection and correction `.gcode` fixtures differ on layer 11) and per-region step-multiple tolerances (`3 steps`) over path-only rendering, uniform intensity scaling, `4x` supersampling with `round()`, or a global scalar tolerance. Uniform intensity changes are invisible to `delta_roughness`, `round()` hides `10%` flow drops, `4x` had `0.015` steps, and a global threshold is either noisy in `center` or blind in corners.
+
+**What went wrong and what it taught**
+Four discoveries came from running real measurements on the Neptune 4 Pro fixtures: (1) path-only rendering gave exact `0.0` for 30% under-extrusion; (2) Pillow's `ImageDraw.line` shifted even-width horizontal lines by 1 px when reversing scan direction between layers 10 and 11 (`+0.0015` artifact), fixed by canonicalizing endpoints (`if p1 < p0: p0, p1 = p1, p0`); (3) 5-decimal `E` rounding in G-code yielded `17.99997` at 4x (and `35.99994` at 8x), truncating 1 px down under `int()` until we added `+ 1e-4`; and (4) an isolated perimeter-only L-shape with no infill had negative `step_size` (`-0.000109`), confirming why `flow_sweep_by_region` marks regions without gap-forming infill as `insufficient_material`.
+
+**The skill**
+Numerical resolution engineering, avoiding quantization artifacts, and physically grounded calibration.
+
+**Three questions to answer**
+1. Why does `gbac/rasterizer.py` use `8x` supersampling plus `int(...)` and box-downsampling instead of `round()` at `10 px/mm`, and why does monotonicity fail below roughly `0.25x` flow?
+2. Why did `render_layer` have to ignore `M221` in `01-neptune4pro-correct-under-extrude.gcode` when deriving `flow_ratio`, and what physical property of `00-...` vs `01-...` does that exploit?
+3. Why did `center` show `~2.6x` larger `delta_roughness` than the four corners at `0.70x` flow, and how does per-region tolerance mapping prevent a single threshold from being trigger-happy or blind?
+
+---
+
+## Phase 4 — Repair history, bounded context, and job-wide repeat guard
+
+**What we built**
+We activated `PROVISIONAL_VERIFY_TOLERANCE` with the 3-step per-region mapping and a startup warning, added a versioned SQLite repair history store (`gbac/history.py`), wired bounded `recent_attempts` lookup into `gbac/info.py`, and enforced a job-wide `"repeated_fix"` rule in `gbac/validator.py`.
+
+**Why it exists**
+Without persistent repair history and a code-enforced repeat guard, a planner seeing a recurring defect in the same print job would keep proposing the exact same failed G-code adjustment on every inspection cycle, and an unbounded history list would bloat the planner's prompt context.
+
+**How it works, in the code**
+1. `gbac/config.py` (`PROVISIONAL_VERIFY_TOLERANCE`, `RunConfig.is_provisional_tolerance`) sets the provisional mapping (`top_left: 0.008932`, `top_right: 0.008852`, `bottom_left: 0.009214`, `bottom_right: 0.009135`, `center: 0.023405`, `full: 0.013243`) with an invalidation comment (real camera noise, or changes to `SUPERSAMPLE_FACTOR`, `px_per_mm`, or bbox rules), and `gbac/pipeline.py` (`Pipeline.build`) logs a `WARNING` while active.
+2. `gbac/history.py` (`SCHEMA_VERSION = 1`, `RepairHistoryStore`, `RepairAttempt`) stores one row per verified attempt in `repair_attempts(id, job_id, layer, defect_class, region, proposed_action, validated_action, verifier_score, classification, tolerance_used, created_at)` synced with `schema_meta` and `PRAGMA user_version`, with zero model prose fields.
+3. `gbac/verifier.py` (`VerifyVerdict.score`) passes exact numeric scores to `Pipeline._verify_if_due`, which calls `self.history.record_attempt(...)`.
+4. `gbac/info.py` (`load_recent_attempts`, `build_context`) caps history to `MAX_RECENT_ATTEMPTS_LIMIT = 10` (`DEFAULT_RECENT_ATTEMPTS_LIMIT = 5`) for `defect_class` and populates `constraints["must_not_repeat"]` via `RepairHistoryStore.failed_actions`.
+5. `gbac/validator.py` (`normalize_command`, `RULES` containing `"repeated_fix"`, `validate_commands`, `validate_plan`) parses and normalizes commands so casing/spacing variants (`"m221 s 105"` vs `"M221 S105"`) are refused with `"repeated_fix"`.
+
+**The decision we made and the alternative we rejected**
+We chose to enforce `"repeated_fix"` in deterministic validator code scoped per `job_id`, `(defect_class, region)` rather than relying on a planner prompt instruction or scoping bans globally across all jobs. Prompt rules can be ignored by an LLM, and cross-job bans would block valid fixes on a different filament or geometry; scoping to one job holds filament, geometry, and thermal state constant.
+
+**What went wrong and what it taught**
+Setting `RunConfig.verify_tolerance` to a non-`None` dict broke `Pipeline.build`'s Phase 1.5 check (`config.mode == "mock" and config.verify_tolerance is None`), which briefly routed `--mode mock` into `DifferenceVerifier` against `PlaceholderFrameSource` text bytes. Separating `ScriptedVerifier` selection strictly on `config.mode == "mock"` kept mock mode decoupled from tolerance config.
+
+**The skill**
+Stateful loop control, schema-versioned local persistence, and deterministic policy enforcement over LLM prompting.
+
+**Three questions to answer**
+1. Why is `failed_actions` in `gbac/history.py` scoped to one `job_id` rather than across all past jobs or only the previous single layer?
+2. Why does `gbac/validator.py` use `normalize_command` instead of raw string equality when checking `"repeated_fix"`, and why is the check enforced in `validator.py` instead of only in `PLANNER_SYSTEM_PROMPT`?
+3. What four changes invalidate `PROVISIONAL_VERIFY_TOLERANCE`, and why does `repair_attempts` forbid model prose fields like `diagnosis` or `rationale`?
+
+---
+
+## Phase 5 — Stdlib OpenAI-compatible client, vision repair, planner allowlist gate, and exchange audit
+
+**What we built**
+We rewrote `gbac/llm.py` to use Python stdlib HTTP only behind a compact `LLMClient(base_url, model, timeout_s, retries)` interface, added a single-attempt malformed-reply repair loop to `HttpVision`, added client-side allowlist + single-action + rationale enforcement to `HttpPlanner`, and logged every raw request/response (with only image bytes omitted) to `AuditLog`.
+
+**Why it exists**
+Using `requests` in `gbac/llm.py` added a third-party dependency to the model layer; single-shot vision parsing wasted recoverable JSON glitches while an unguarded retry could loop forever; and trusting the planner to remember `allowed_actions` or output only one command risked surprising the validator or leaking unlogged model behavior.
+
+**How it works, in the code**
+1. `gbac/llm.py` (`LLMClient`, `sanitize_request`, `_is_timeout_exception`) posts via `urllib.request.urlopen` with `1 + retries` transport attempts, `json_schema` -> `json_object` fallback on 400/422, `Draft202012Validator` checking, and `exchanges` recording (`"<omitted_image_bytes>"` replacing inline image data URLs).
+2. `gbac/vision.py` (`HttpVision.analyse`, `VisionResult.failure_reason`) retries once on `LLMParseError`/`LLMSchemaError`/`ContractError` by re-sending the frame, prompt, `assistant` raw output, and validation error; if repair fails it sets `failure_reason="vision_repair_failed"` (or `"vision_timeout"` / `"vision_http_error"` on transport errors).
+3. `gbac/gate.py` (`REASONS`, `evaluate`) escalates immediately on `"vision_repair_failed"`, `"vision_timeout"`, or `"vision_http_error"` without triggering camera retake loops.
+4. `gbac/planner.py` (`HttpPlanner.plan`, `HttpPlanner._resolve_allowlist`) injects `"allowlist"` into the outgoing request and raises `LLMSchemaError` client-side if `rationale` is blank, `decision == "plan"` does not have `len(commands) == 1`, or the command family is outside the allowlist—before reaching `gbac/validator.py`.
+5. `gbac/audit.py` (`"llm_exchange"` in `EVENTS`) and `gbac/pipeline.py` (`_record_llm_exchanges`) flush `pop_exchanges()` in `finally`/error paths so successful, repaired, and failed calls are all replayable in `audit.jsonl`.
+6. `gbac/history.py` (`RepairHistoryStore.failed_actions`) carries the one-line docstring explaining why the repeat guard is job-wide.
+
+**The decision we made and the alternative we rejected**
+We chose to keep `gbac/schemas/fix_plan.schema.json` frozen (`maxItems: 2`) and enforce the 1-action and allowlist rules in `HttpPlanner.plan` rather than modifying the frozen schema or letting invalid planner replies fall through to `gbac/validator.py`. Keeping `/schemas/*.json` frozen preserves contract invariants, while failing client-side prevents multi-action or out-of-allowlist model drift from counting as normal envelope replans.
+
+**What went wrong and what it taught**
+Python's `urllib.request.urlopen` wraps socket timeouts inside `urllib.error.URLError(reason=TimeoutError(...))` rather than raising bare `TimeoutError` directly, so `_is_timeout_exception` must inspect `exc.reason` to guarantee timeouts always map to `LLMTimeoutError` instead of `LLMHttpError`.
+
+**The skill**
+Zero-dependency stdlib HTTP integration, bounded repair loops, and replayable audit logging.
+
+**Three questions to answer**
+1. Why does `HttpVision.analyse` perform one repair retry on `LLMParseError`/`LLMSchemaError` but zero repair retries on `LLMTimeoutError` or `LLMHttpError`, and what happens in `gbac/gate.py` afterward?
+2. Why does `HttpPlanner.plan` enforce the allowlist and 1-command rule client-side even though `gbac/validator.py` already enforces the allowlist?
+3. What is the difference between what `AuditLog` records under `"llm_exchange"` versus what `RepairHistoryStore` persists in `repair_attempts`?
+
+---
+
+## Phase 6 — Read-only local API and recorded-run dashboard
+
+**What we built**
+We added a stdlib-only read-only local HTTP API (`gbac/api.py`) bound to `127.0.0.1` that projects recorded `runs/<id>/audit.jsonl` logs and optional `ground_truth.json` manifests into structured run, layer, frame-image, and detection-accuracy endpoints. We paired it with a Vite + React + Tailwind dashboard (`dashboard/`) that inspects recorded runs layer by layer, renders frame images separately as PNG bytes, surfaces missing values explicitly instead of fabricating defaults, and keeps accuracy metrics in an explicit empty state when no ground truth exists.
+
+**Why it exists**
+Inspecting raw multi-line `audit.jsonl` logs and 27-byte placeholder frames by hand hides pipeline behavior across layers and makes unrecorded fields easy to overlook. Without strict read-only binding, explicit ground-truth separation, and transparent missing-value handling, a dashboard risks mutating run state, inlining giant base64 payloads, substituting `0` for `null` verifier scores, or measuring model predictions against themselves to claim fake accuracy.
+
+**How it works, in the code**
+1. `gbac/api.py` (`list_runs`, `_summarize_run`, `_extract_outcome`) scans `runs/*/audit.jsonl` on each read (newest first) to return run id, start timestamp, mode, inspected layer count, non-`"clean"` vision classes, final outcome, and `has_ground_truth`.
+2. `gbac/api.py` (`get_run_detail`, `_validate_run_dir`, `_resolve_frame_path`) enforces traversal-safe run lookup (`_SAFE_ID_RE`), groups audit events by integer layer (`vision`, `gate`, `plan`, `command_sent`/`execution`, `verifier`, `printer_state`, `ground_truth`), leaves missing fields as `None`, and exposes `/api/runs/{id}/frames/{layer}.png` URLs rather than base64 strings.
+3. `gbac/api.py` (`read_frame_png`, `_is_decodable_image`) validates PNG magic or opens JPEG/PNG frames via Pillow to stream PNG bytes on `GET`, returning HTTP `404` (`"frame_unavailable"`) for 27-byte mock placeholder files rather than corrupted image bytes.
+4. `gbac/api.py` (`compute_accuracy`, `_load_ground_truth`) reads only optional `runs/<id>/ground_truth.json` (`{"layers": ...}` or `{"seeded": ...}`), matches exact `vision_result` `primary_class` hits against seeded layers, and computes `runs_count`, `detection_rate`, and avg/min/max/p95 `latency_ms` per defect class—returning `has_ground_truth: false` if no manifest is present.
+5. `gbac/api.py` (`make_handler`, `create_server`, `main`) mounts `ThreadingHTTPServer(("127.0.0.1", port), ...)` and rejects `POST`, `PUT`, `PATCH`, and `DELETE` with HTTP `405` (`"method_not_allowed"`).
+6. `dashboard/vite.config.js` and `dashboard/src/App.jsx` (`App`, `MissingBadge`, `renderValue`, `formatTolerance`) proxy `/api` to `127.0.0.1:8765`, render a run selector, layer inspector (`<img>` when `frame.available` else placeholder metadata, vision verdict, proposed/executed commands, verifier score vs tolerance, and printer snapshot), and the accuracy panel with explicit `No ground truth recorded yet` empty state.
+
+**The decision we made and the alternative we rejected**
+We chose to derive the run API cleanly on read from the existing append-only `runs/<id>/audit.jsonl` files plus an optional `ground_truth.json` manifest (with manual refresh and optional 5-second polling in React) rather than adding a new database write-ahead snapshot table or an SSE/WebSocket streaming endpoint. Deriving from `audit.jsonl` leaves the Phase 0-5 pipeline untouched, prevents divergence between pipeline logs and dashboard state, and requires zero write endpoints or server state outside `runs/`.
+
+**What went wrong and what it taught**
+Initial API unit tests synthesized flat event dicts and missed the actual `payload` envelope and `primary_class` nesting used by `AuditLog`, causing two immediate failures in `tests/test_api.py`. Aligning `_sample_events` with real recorded `runs/*/audit.jsonl` events exposed the exact shape differences early, including the fact that mock runs write `score: null` and `27`-byte text placeholders (`GBAC-PLACEHOLDER-FRAME-*`), which confirmed why both the API and React components must treat `null` and non-image frames as first-class states rather than defaults.
+
+**The skill**
+Read-only operational observability, honest UI state modeling for incomplete telemetry, and leak-free evaluation against explicit ground truth.
+
+**Three questions to answer**
+1. Why must `compute_accuracy` in `gbac/api.py` refuse to infer ground truth from `vision_result` or `gate_verdict`, and what empty state does `dashboard/src/App.jsx` render when `runs/` contains only unannotated runs?
+2. Why does `read_frame_png` return HTTP `404` (`"frame_unavailable"`) for the 27-byte `L*_top.jpg` files in mock runs, and why are frames served as `/api/runs/{id}/frames/{layer}.png` instead of base64 fields in `GET /api/runs/{id}`?
+3. What would break silently in operator trust if `App.jsx` coerced `null` verifier `score` or missing `printer_state` fields to `0` or `"-"`, instead of rendering an explicit missing state?
+
+---
+
+## Phase 7 (Part 1 & 2) — Workstation redesign, on-image vision annotation, and synchronized 3D printer view (synthetic preview)
+
+**What we built**
+We wrote a concrete design brief covering exact hex tokens, type/spacing scales, `1440px`/`1024px` layouts, and a strict motion budget, then rebuilt `dashboard/` against a single switchable fake-data module (`USE_FAKE_DATA = true`) with zero API calls. One shared `selectedLayer` state simultaneously drives the scrubbed horizontal layer timeline, the hero frame with its vision verdict annotated directly on the judged region, the synchronized Three.js bed/gantry/toolhead/part model, and Kokonut UI telemetry cards.
+
+**Why it exists**
+Separating a tiny vision card from a generic layer button strip forces the operator to cross-reference coordinates mentally, while letting 3D printer state lag or run independently creates visual disagreement with the camera frame. Locking timeline, frame annotation, 3D geometry, and readouts behind one state variable and explicitly labeling all fake geometry as synthetic eliminates state drift and stops placeholder geometry from masquerading as a live scan.
+
+**How it works, in the code**
+1. `dashboard/src/data/runSource.js` (`USE_FAKE_DATA`, `loadRunSnapshot`, `buildSyntheticFrameDataUrl`) supplies all six synthetic inspected layers (`5, 10, 15, 20, 25, 30`), SVG top-down frames, fake vision/plan/verifier/printer fields (with deliberate `null` gaps on L15 `z_offset_mm` and L30 `latency_ms`), and synthetic layer geometry behind one toggle.
+2. `dashboard/src/components/LayerTimeline.jsx` (`LayerTimeline`) renders a scrubbable layer axis track anchored by an `anime.js` cursor needle (`animate`) and `Motion Primitives` `ExpandingLayerShell` (`layout` + `AnimatePresence`) so only the selected checkpoint expands horizontally.
+3. `dashboard/src/components/FrameHero.jsx` (`FrameHero`, `REGION_BOXES`) displays the large top-down hero frame and overlays the vision verdict callout (`defect_class`, `severity`, `confidence`, `summary`) directly over the judged 3x3 zone (`top_left`, `top_right`, `bottom_left`, `bottom_right`, `center`, or `full`) with no separate vision card.
+4. `dashboard/src/components/PrinterScene3D.jsx` (`PrinterScene3D`) renders a Neptune 4 class Three.js scene (bed, grid, Z pillars, X gantry, toolhead nozzle, and layer-by-layer stacked slices with defect zone highlighting) driven strictly by `layerData` on select/drag/resize, labeled `Synthetic Geometry`.
+5. `dashboard/src/components/AnimatedCounter.jsx` (`AnimatedCounter`) uses `anime.js` to count numeric telemetry changes over `320ms`, short-circuiting immediately to `Not recorded` for `null` values; `dashboard/src/components/kokonutui/surface-card.jsx` (`NotRecorded`) preserves missing values explicitly; `dashboard/src/App.jsx` (`App`) binds every panel to `selectedLayer` under outcome-only green/amber/red semantics (later upgraded in Phase 7.5 with `AnimatedGroup`, `AnimatedBackground`, `MorphingPopover`, Kokonut components, Watermelon spotlight cards, and BKLit charts).
+
+**The decision we made and the alternative we rejected**
+We centralized all synthetic inspection data and `USE_FAKE_DATA` inside `src/data/runSource.js` and removed layout animations from non-timeline cards rather than sprinkling hardcoded mock arrays into components or adding continuous idle hover/3D turntable loops. Keeping `loadRunSnapshot()` as the sole data boundary lets real `/api/runs/{id}` wiring swap in later without touching components, while keeping non-budget animations off holds to the strict rule that only load fades, selected-layer expansion, and changing numbers animate.
+
+**The skill**
+State-synchronized multi-view visualization, strict motion-budget discipline, and isolated data-adapter boundaries before backend integration.
+
+**Three questions to answer**
+1. Why are all fake frames, vision verdicts, toolhead coordinates, and layers kept behind `USE_FAKE_DATA` in `dashboard/src/data/runSource.js` instead of mocking `fetch()` calls inline across components?
+2. Why does the Phase 7 dashboard render `Vision Verdict` as a bounding-box callout over the judged zone in `FrameHero.jsx` and share one `selectedLayer` variable with `PrinterScene3D.jsx`, rather than giving Vision its own card and 3D its own stepper?
+3. What is each color (`#22C55E`, `#F59E0B`, `#EF4444`, `#38BDF8`) exclusively allowed to signify under the design brief, and why must `AnimatedCounter.jsx` bypass counting for `null` inputs?
+
+---
+
+## Phase 7.5 — Interactive 3D co-hero, viewport-filled layout, scan/scrub motion, and library composition
+
+**What we built**
+We promoted the Three.js printer view to a `>= 480px` co-hero paired side-by-side with the hero frame to fill `1440x900` and `1024x768` viewports without modifying `gbac/api.py`, the pipeline, frozen schemas, or `dashboard/src/data/runSource.js`. We added continuous layer extrusion, slow 1 rev/30s auto-orbit with 3-second drag-release resume, wheel zoom, raycast click-to-select on the printed 3D part, a 1.2s Play loop, a single 600ms scan sweep plus double-pulse reticle, deterministic harmonic temperature oscillation (`<= 0.08 C`), a draggable L20/L25 before/after divider wipe, a clickable full-report Morphing Popover, a 4-stage Decision Walkthrough, radial spotlight cards, `d3-shape` BKLit sparkline/latency charts, and `prefers-reduced-motion` compliance.
+
+**Why it exists**
+A passive UI makes the closed loop feel abstract and leaves half the 3D scene disconnected from the timeline. Allowing the user to scrub layers, drag a before/after repair wipe, step through `Vision -> Planner -> Validator -> Command Sent`, or click directly on the 3D printed stack closes the feedback loop between spatial defect geometry and pipeline telemetry without violating outcome-only colors or reduced-motion accessibility.
+
+**How it works, in the code**
+1. `dashboard/src/hooks/useReducedMotion.js` (`useReducedMotion`) watches `prefers-reduced-motion: reduce` so Play playback, 3D auto-orbit, temperature oscillation, scan sweeps, character scrambles, and animated gradients render immediately in static state when enabled.
+2. `dashboard/src/components/PrinterScene3D.jsx` (`PrinterScene3D`) renders a `min-h-[480px]` Three.js scene with 1 rev/30s yaw orbit (`(2 * Math.PI) / 30` rad/s pausing on drag and resuming after `3000ms`), clamped wheel zoom, interpolated layer slice extrusion (`displayLayer -> targetLayer`), and `THREE.Raycaster` click selection mapped to `[5, 10, 15, 20, 25, 30]`.
+3. `dashboard/src/components/FrameHero.jsx` (`FrameHero`) renders low-opacity `TopoBackground`, runs a single `600ms` top-to-bottom `anime.js` scan line + 2-pulse reticle highlight on layer selection, opens `MorphingPopover` on region click, and enables a draggable before/after clip wipe whenever both verified frames exist.
+4. `dashboard/src/components/LayerTimeline.jsx` (`LayerTimeline`) adds an `anime.js` needle, lit-up passed ruler ticks, Motion Primitives `AnimatedBackground` active gradient border, hover tooltips (`defect_class`, `score`, outcome), and Kokonut `AttractButton` driving the `1200ms` Play loop that pauses on any click or keypress.
+5. `dashboard/src/components/watermelon/SpotlightCard.jsx` (`SpotlightCard`), `dashboard/src/components/motion-primitives/AnimatedGroup.jsx` (`AnimatedGroup`), `dashboard/src/components/kokonutui/{SplitFlapText,TextRewind,UptimeCard,ToolCalls}.jsx`, and `dashboard/src/components/bklit/{GlowingSparkline,AccuracyChart}.jsx` assemble the bottom workbench strip with deterministic `selectedLayer` harmonic micro-oscillation in `App.jsx` and `d3-shape` curves/bars.
+
+**The decision we made and the alternative we rejected**
+We adapted the shadcn-style Motion Primitives, Kokonut UI, Watermelon UI, and BKLit UI components into clean JSX equivalents wired directly to our existing JS + Tailwind v4 Vite setup and single `runSource.js` boundary rather than installing Next.js/TypeScript CLI scaffolds (`@/components/ui/...`) or fabricating ground-truth accuracy percentages in the BKLit chart. Keeping components in plain JSX behind `USE_FAKE_DATA = true` preserved zero changes to the data contract while keeping accuracy explicitly unrecorded until real `ground_truth.json` runs are wired.
+
+**What went wrong and what it taught**
+Checking the public registries showed that `kokonutui.com/r/registry.json` does not publish `magnet-button` (Kokonut names it `attract-button`) or `text-rewind`, and `registry.watermelon.sh/r/index.json` returned 404 while `ui.watermelon.sh/r/registry.json` holds Watermelon's TSX blocks. Verifying live registry slugs instead of assuming package names caught missing components upfront and kept our attribution exact.
+
+**The skill**
+Direct-manipulation 3D/2D view synchronization, accessibility-first motion orchestration, and registry component composition without schema drift.
+
+**Three questions to answer**
+1. How does `PrinterScene3D.jsx` distinguish an orbit drag from a click-to-select layer on the 3D part, and how does it let you click an upper checkpoint even when only lower layers are extruded?
+2. Why is the live hotend/bed temperature oscillation in `App.jsx` driven by `selectedLayer` plus a harmonic clock instead of `Math.random()`, and what happens when `prefers-reduced-motion: reduce` is active?
+3. Why did `AccuracyChart.jsx` plot vision latency across layers while displaying `"Not recorded (no ground truth)"` rather than plotting synthetic accuracy percentages?
+
+---
+
+## Phase 8 — Rasterized PNG persistence, byte-identical serving, and live API dashboard wiring
+
+**What we built**
+We replaced the pipeline's on-disk placeholder frame path with real PNG persistence from `gbac/rasterizer.py` into `runs/{id}/frames/{layer}.png` (`RasterFrameSource` and `NoFrameSource`), updated `CaptureNode` so vision analysis, disk storage, and `/api/runs/{id}/frames/{layer}.png` share identical PNG bytes, deleted all placeholder handling from `gbac/api.py`, and flipped `USE_FAKE_DATA = false` in `dashboard/src/data/runSource.js` so the redesigned workstation renders live recorded runs and missing values (`Not recorded`, empty accuracy state) without touching `verifier.py`, `validator.py`, frozen schemas, or `configs/envelope.json`.
+
+**Why it exists**
+Placeholder ASCII files look like broken runs on a live dashboard, and any re-encoding between vision input and HTTP serving means the operator is not looking at the exact image the model evaluated. Dropping placeholders completely, forcing `frames_recorded: false` when no extrusion path data exists, and loading real runs behind a single adapter flag eliminates synthetic leftovers while keeping offline UI development swappable.
+
+**How it works, in the code**
+1. `gbac/config.py` (`RunConfig.gcode_path`, `from_env`) and `gbac/cli.py` (`--gcode`) resolve the job's G-code path (defaulting in mock CLI runs to `fixtures/frames/00-neptune4pro-detect-under-extrude.gcode` when `GCODE_FILE` is not suppressed).
+2. `gbac/capture.py` (`RasterFrameSource`, `NoFrameSource`, `_normalize_to_png_bytes`, `CaptureNode.capture`) parses extrusion paths once, writes PNG bytes to `runs/{id}/frames/{layer}.png` and puts the exact same bytes on `CaptureBundle.top_bytes`; when no path data exists, zero files are written (`status: "not_recorded"`).
+3. `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.summary`) drops `PlaceholderFrameSource` and records `"frames_recorded": bool` in `run_finished`.
+4. `gbac/api.py` (`_resolve_png_path`, `_run_has_recorded_frames`, `read_frame_png`, `FrameNotRecorded`) serves raw `runs/{id}/frames/{layer}.png` bytes verbatim via `read_bytes()`, deletes all placeholder JPEG/ASCII code, exposes `frames_recorded` on `/api/runs` and `/api/runs/{id}`, and returns `404` (`"frame_not_recorded"`) when absent.
+5. `dashboard/src/data/runSource.js` (`USE_FAKE_DATA = false`, `loadDashboardSnapshot`, `adaptApiRun`), `dashboard/src/components/bklit/AccuracyChart.jsx`, and `dashboard/src/App.jsx` wire the UI cleanly to `/api/runs`, `/api/runs/{id}`, and `/api/accuracy`, keeping missing fields as `"Not recorded"` and keeping the accuracy panel in its empty state whenever `has_ground_truth` is false.
+
+**The decision we made and the alternative we rejected**
+We moved canonical frame persistence directly to `runs/{id}/frames/{layer}.png` as raw PNG bytes and dropped legacy `L*_top.jpg` placeholder parsing from `gbac/api.py`, rather than keeping lossy `.jpg` capture outputs and re-encoding on the fly in HTTP handlers. Writing PNG once at capture time makes `vision_seen_bytes == disk_bytes == served_bytes` trivial to verify and keeps HTTP handlers completely stateless.
+
+**What went wrong and what it taught**
+Inspecting `fixtures/frames/00-neptune4pro-detect-under-extrude.gcode` revealed only 24 layers (`1..24`), and checking `tests/test_pipeline.py` showed its synthetic verifier tests place `.jpg` frames in `frames_dir` alongside `Job.load(configs/job.example.json)`. Scoping `gcode_path` resolution on `RunConfig` with `from_env()` mock fallback while checking non-empty `frames_dir` kept every synthetic/pipeline test green and produced a complete real-frame mock run (`run_20261211T062604_0fc1bb`, layers `[5, 10, 15, 20]`).
+
+**The skill**
+End-to-end data-lineage integrity (`Sha256`/byte identity), fail-closed API contracts without placeholders, and clean fake-to-live adapter cutover.
+
+**Three questions to answer**
+1. How does `gbac/capture.py` guarantee that the bytes seen by `HttpVision.analyse`, stored at `runs/{id}/frames/{layer}.png`, and served by `read_frame_png` are bit-for-bit identical?
+2. What happens under both `Pipeline.build` and `gbac/api.py` when a job has no extrusion path data or travel-only G-code?
+3. Why does `AccuracyChart.jsx` refuse to display a fallback latency bar chart when `accuracy.has_ground_truth` is false, and what single toggle switches between offline preview and the live API without touching components?
+
+---
+
+## Phase 9 — Warm-black editorial visual system, duty-rostered type, sticky bar, and deterministic hero toolpath
+
+**What we built**
+We replaced every cold grey, gradient surface, rounded corner, and drop shadow in `dashboard/` with a warm-black token system (`dashboard/src/styles/tokens.css`), enforced strict typeface duty rosters (`Satoshi`/`Inter` for structure, `JetBrains Mono` fallback for all numbers/codes/timestamps/tags, and `Shantell Sans` solely for one plain-English sentence note), separated amber (`#ffb454`) strictly for touchable controls from green/grey/red verdicts (`#7fd18c`/`#8a8580`/`#e2685c`), promoted the top scrubber/Play/Wipe/Layer controls to a pinned sticky bar, laid out the decision loop as numbered sections (`... 01 VISION SAW` through `... 04 COMMAND SENT` plus `05`–`07`), and drew the selected layer's deterministic toolpath in `HeroField.jsx`. All `182` Python tests and the read-only API remained untouched.
+
+**Why it exists**
+Using the same accent hue for both clickable buttons and verdict pills makes the screen ambiguous to scan under stress, while card grids with drop shadows and rounded corners scatter a single chronological causal chain (`Vision -> Planner -> Validator -> Command`). Locking one color to touchability, three colors strictly to outcomes, three typefaces to separate roles, and numbered editorial chapters restores hierarchy without altering data or behavior.
+
+**How it works, in the code**
+1. `dashboard/src/styles/tokens.css`, `dashboard/index.html`, `dashboard/src/main.jsx`, and `dashboard/src/index.css` define `--bg-base: #070503`, `--bg-raised: #0e0b08`, `--hairline: rgba(255,255,255,0.07)`, `--text-primary: #e8e2d9`, `--text-secondary: #9a9186`, `--accent: #ffb454`, verdict tokens (`#7fd18c`, `#8a8580`, `#e2685c`), `--radius-none: 0px`, `@fontsource/inter`/`@fontsource/jetbrains-mono`/`@fontsource/shantell-sans`, and Fontshare `Satoshi`.
+2. `dashboard/src/components/StickyControlBar.jsx` (`StickyControlBar`) pins the scrubber track, Play `AttractButton`, before/after wipe toggle, and mono `SplitFlapText` layer readout to `top: 0`, collapsing on `< md` widths to scrubber and Play only.
+3. `dashboard/src/components/HeroField.jsx` (`HeroField`) extracts luminance edges on an offscreen Canvas2D from `layerData.frame.url`, applies per-pixel radial alpha masking directly in canvas pixels (zero CSS gradient surfaces), drifts cleanly at 42s when reduced motion is off, and renders nothing when `frameAvailable` is false.
+4. `dashboard/src/components/{FrameHero,PrinterScene3D,LayerTimeline}.jsx`, `dashboard/src/components/bklit/{GlowingSparkline,AccuracyChart}.jsx`, `dashboard/src/components/kokonutui/{UptimeCard,SplitFlapText,TextRewind,AttractButton}.jsx`, and `dashboard/src/App.jsx` enforce verdict-only colors, one `font-human` sentence (`plainEnglishChangeNote`), and numbered chapters `... 01` through `... 07`.
+
+**The decision we made and the alternative we rejected**
+We derived `HeroField` toolpath edges directly from the layer's recorded `/api/runs/{id}/frames/{layer}.png` image via offscreen Canvas2D with pixel-level alpha falloff rather than adding a G-code parser endpoint to `gbac/` or using CSS gradient masks. Reading the existing PNG preserves zero edits under `gbac/`, avoids CSS gradient surfaces entirely, and stays deterministic per layer (`run_20261211T062604_0fc1bb`).
+
+**What went wrong and what it taught**
+`Departure Mono` had no npm font package so `@fontsource/jetbrains-mono` served as the bundled mono fallback while Fontshare `Satoshi` and `Shantell Sans` loaded cleanly; visually inspecting our first scrolled screenshot also caught `UptimeCard` wrapping units onto second lines at `md:grid-cols-6`, fixed by switching to a clean `3x2` grid.
+
+**The skill**
+Design-token discipline, contrast-verified dark typography hierarchy, and pure visual refactoring with zero backend or behavioral regression.
+
+**Three questions to answer**
+1. Why is amber (`#ffb454`) forbidden from inconclusive verdict badges in Phase 9, and how does shifting `inconclusive` to `#8a8580` improve operator scan clarity?
+2. How does `HeroField.jsx` draw a deterministic toolpath behind the hero without modifying `gbac/`, without calling `Math.random()`, and without using CSS background gradients?
+3. What did the fallback strategy use for `Departure Mono`, `Satoshi`, and `Shantell Sans`, and where is `.font-human` restricted on screen?
+
+---
+
+## Phase 10 — VisionSource protocol, fail-closed RemoteVision, stdlib .env loader, and loud source labels
+
+**What we built**
+We defined the `VisionSource` protocol (`inspect(image_bytes, context) -> VisionResult`) in `gbac/vision.py` with three implementations (`ScriptedVision`, `NoVision`, and `RemoteVision`), added `strip_markdown_fences` and PNG data URL (`<= 1024px`) handling in `gbac/llm.py` and `gbac/vision.py`, added `load_env_file` in `gbac/config.py` (never overwriting real environment variables) with empty vision vars in `.env.example`, updated `gbac/gate.py`, `gbac/pipeline.py`, and `gbac/api.py` to record `source`, `status`, `model`, `error`, and exact rendered `prompt`, and displayed the vision source badge (`SCRIPTED`, `REMOTE`, `NOT_CONFIGURED`) visibly beside every verdict on the dashboard.
+
+**Why it exists**
+When a run mixes canned fixtures with real rasterized frames, silent fallbacks hide whether a model ever inspected the pixels. Separating `ScriptedVision`, `NoVision`, and fail-closed `RemoteVision` (`vision_failed` / `vision_unparseable`, zero regex scraping) behind one protocol and printing the source in mono weight beside every verdict stops scripted outputs from impersonating real model judgment.
+
+**How it works, in the code**
+1. `gbac/vision.py` (`VisionSource`, `ScriptedVision`, `NoVision`, `RemoteVision`, `prepare_vision_image`, `render_vision_prompt`) implements `inspect(image_bytes, context)` resizing images `> 1024px` long edge to PNG (`data:image/png;base64,...`), saving the exact rendered `[SYSTEM]/[USER]` prompt in `VisionResult.prompt`, and mapping transport/timeout failures to `status="vision_failed"` and parse/schema errors to `status="vision_unparseable"`.
+2. `gbac/llm.py` (`build_user_content`, `strip_markdown_fences`, `LLMClient.chat_json`) attaches PNG/JPEG base64 data URLs and strips only outer triple-backtick fences before strict `Draft202012Validator` validation.
+3. `gbac/config.py` (`load_env_file`) and `.env.example` populate unset `os.environ` keys from `.env` without overwriting real environment variables.
+4. `gbac/gate.py` (`REASONS`, `evaluate`) and `gbac/pipeline.py` (`Pipeline.build`) escalate cleanly on `"vision_not_configured"` / `"vision_unparseable"` and use `NoVision()` whenever non-mock runs lack `VISION_BASE_URL` or `VISION_MODEL`.
+5. `gbac/api.py` (`get_run_detail`) and `dashboard/src/components/FrameHero.jsx` + `dashboard/src/App.jsx` surface `source`, `status`, and `prompt`, displaying `SCRIPTED` / `REMOTE` / `NOT_CONFIGURED` directly beside every verdict in mono font at matching weight.
+
+**The decision we made and the alternative we rejected**
+We made `RemoteVision` fail closed on any unparseable or prose-wrapped reply after stripping only outer markdown fences (keeping `HttpVision` as a legacy `repair_attempts=1` alias for existing Phase 5 tests), rather than regex-extracting partial defect strings from prose or silently falling back to `ScriptedVision` in non-mock modes. Partial scraping hides schema violations inside bogus defects, whereas `NoVision` and `vision_unparseable` force explicit human escalation.
+
+**What went wrong and what it taught**
+Running the live smoke test against Google AI Studio (`https://generativelanguage.googleapis.com/v1beta/openai/`) caught `_completions_url` appending `/v1/chat/completions` after `/openai`; updating `_completions_url` to detect `/openai` fixed the URL route (`.../v1beta/openai/chat/completions`). After querying `openai/models` (`70` models, where `gemini-3-flash` and `gemini-2.5-flash` returned 404 on this key), switching `.env` `VISION_MODEL` to `gemini-3.5-flash-lite` produced HTTP `200` against `runs/run_20261211T062604_0fc1bb/frames/20.png` with `source="remote"`, `status="ok"`, `parse_ok=True`, and valid `VisionReport` schema compliance (with the model classifying the monochrome G-code raster as `"clean"`).
+
+**The skill**
+Port-and-adapter boundary isolation, fail-closed multimodal API integration with reproducible prompts, and provenance transparency in UI.
+
+**Three questions to answer**
+1. Why does `strip_markdown_fences` remove only outer triple-backtick fences rather than extracting the first `{...}` substring with a regex out of conversational prose?
+2. What does `Pipeline.build` choose when `mode != "mock"` and `VISION_BASE_URL` or `VISION_MODEL` is unset, and why does that differ from `ScriptedVision`?
+3. How does `load_env_file` guarantee real environment variables beat `.env`, and what image normalization does `prepare_vision_image` apply before calling OpenAI-compatible vision endpoints?
+
+---
+
+## Phase 11 — G-code truth fixtures, computed ground truth, and the 2×2 vision-miss isolation
+
+**What we built**
+We added `gbac/ground_truth.py` to derive canned fixtures (`fixtures/canned_vision.json`) and per-run `ground_truth.json` deterministically from parsed G-code extrusion ratios (`flow_ratio`, `nominal_width_mm`, `effective_width_mm`, `segment_count`), generated `runs/run_20261211T062604_0fc1bb/ground_truth.json` so the dashboard Accuracy panel shows live computed metrics (`clean: 100.0% (2/2)`, `under_extrusion: 50.0% (1/2)`), and ran a controlled `2×2` capability-vs-prompt experiment on the real Layer 20 frame (`33.3%` dark interior gaps) comparing `gemini-3.5-flash-lite` against `gemini-3-flash-preview` across baseline vs honest measure-first prompts.
+
+**Why it exists**
+Hand-written canned fixtures contradicted the G-code they claimed to describe — marking Layer 15 `clean` and Layer 20 `under_extrusion` (`center`) even though Layers 11–24 all extruded `71/71` segments at `0.70` flow ratio and rendered byte-identical PNGs. Meanwhile, without parsed ground truth on disk, the Accuracy panel stayed permanently empty and the remote `clean` hallucination from Phase 10 could not be cleanly separated between model capacity and prompt design.
+
+**How it works, in the code**
+1. `gbac/ground_truth.py` (`classify_flow_ratio`, `summarize_gcode_layers`, `build_canned_vision_from_gcode`, `write_canned_vision_from_gcode`, `generate_ground_truth_for_run`) computes length-weighted `flow_ratio`, `nominal_width_mm`, `effective_width_mm`, and `segment_count` per printed layer from `gbac/rasterizer.py::parse_gcode`, classifying `flow_ratio < 0.90` as `under_extrusion` across `"region": "full"`.
+2. `fixtures/canned_vision.json` and `fixtures/canned_plan.json` are aligned with the `00-neptune4pro-detect-under-extrude.gcode` defect band (`layers 1..10 clean`, `layers 11..24 under_extrusion` across `region: "full"`).
+3. `gbac/vision.py` (`BASELINE_VISION_SYSTEM_PROMPT`, `MEASURE_FIRST_VISION_SYSTEM_PROMPT`, `render_vision_prompt`, `RemoteVision`) exposes an optional honest `system_prompt` parameter that preserves full auditability (`VisionResult.prompt`) without leaking layer numbers, flow ratios, or expected labels.
+4. `dashboard/src/components/bklit/AccuracyChart.jsx` displays both the SVG bars and an exact numeric breakdown row per class (`detection_rate`, `detected_count/seeded_count`, `runs_count`, `avg_latency_ms`) directly when `has_ground_truth` is true.
+5. `tests/test_ground_truth.py` asserts byte-identical frames receive identical canned labels, every canned label agrees with `flow_ratio`, generated `ground_truth.json` covers every inspected layer with exact widths/counts, `compute_accuracy`/`/api/accuracy` report real metrics, and the measure-first prompt contains no answer leaks.
+
+**The decision we made and the alternative we rejected**
+We kept `VISION_SYSTEM_PROMPT = BASELINE_VISION_SYSTEM_PROMPT` as the production default while exposing `MEASURE_FIRST_VISION_SYSTEM_PROMPT` as a selectable variant, rather than promoting the measure-first prompt to default. In the `2×2` experiment on Layer 20 (`33.3%` pixel gaps), model capability settled the miss (`gemini-3.5-flash-lite` hallucinated `0%` gap/`clean` on both prompts whereas `gemini-3-flash-preview` detected `under_extrusion`/`region: "full"` on both), and an extra sanity check on clean Layer 5 showed that instructing `gemini-3-flash-preview` to hunt for dark gap percentages caused a false positive (`under_extrusion`, `dark_gap_pct: 2%`) while the baseline prompt cleanly returned `clean`.
+Production `.env` uses `gemini-3-flash-preview` rather than the cheaper `gemini-3.5-flash-lite` because the `2×2` isolation proved `gemini-3.5-flash-lite` fails to see the `33.3%` under-extrusion gap (`clean`, `dark_gap_pct: 0%`) across both baseline and measure-first prompts.
+
+**What went wrong and what it taught**
+On initial `2×2` probes against Google AI Studio, `gemini-2.5-pro` returned HTTP `404` (retired for new users), `gemini-3.1-pro-preview` / `gemini-pro-latest` returned `429` (zero free quota), and `gemini-3-flash-preview` initially truncated JSON mid-stream under the default `max_tokens=1024` thinking budget — raising `max_tokens=4096` resolved the truncation cleanly. Updating `canned_vision.json` to mark Layer 15 `under_extrusion` also exposed five legacy synthetic tests in `tests/test_pipeline.py` and `tests/test_history.py` that hardcoded defect layer `20`/`"center"`, which were aligned cleanly to the real onset (`15`, `"full"`).
+
+**The skill**
+Mechanical derivation of fixtures and ground truth from physical geometry, factorial hypothesis isolation (`2×2` model vs prompt matrix) with negative-class false-positive controls, and honest prompt engineering with zero target leakage.
+
+**Three questions to answer**
+1. Why is deriving `fixtures/canned_vision.json` and `ground_truth.json` directly from `parse_gcode` superior to hand-curated fixture files, and what bug in our old Layer 15/20 fixtures did byte-hashing expose?
+2. What did the `2×2` experiment prove about why `gemini-3.5-flash-lite` called Layer 20 `"clean"`, and why did our follow-up check on Layer 5 stop us from replacing `VISION_SYSTEM_PROMPT` with the measure-first prompt blindly?
+3. Look at `runs/run_20261211T062604_0fc1bb` in the Accuracy panel (`clean: 100.0%`, `under_extrusion: 50.0%`): why does that recorded run score 1/2 on `under_extrusion`, and why is exposing a real 50% miss better than hiding it behind an empty state?
+
+---
+
+## Phase 12B — Explicit `software_loop` mode, token budget fix, false-positive anatomy, and honest provenance
+
+**What we built**
+We raised `VISION_MAX_TOKENS=4096` in `.env` and `.env.example` so `gemini-3-flash-preview` stops truncating JSON under its thinking budget, added an explicit opt-in `software_loop` run mode (`--software-loop`, pairing `MockTransport`, `RemoteVision`, and `DifferenceVerifier` with no printer involved), recorded `software_loop`, `no_printer`, `vision_source`, and `planner_source` in `audit.jsonl` and `/api/runs`, and displayed both `SOFTWARE LOOP - NO PRINTER` and `PLANNER: SCRIPTED` next to the vision source badge (`REMOTE`) on the dashboard. Running the real `software_loop` on [01-neptune4pro-correct-under-extrude.gcode](file:///D:/hope%20intern/fixtures/frames/01-neptune4pro-correct-under-extrude.gcode) executed all four layers with zero parse failures while keeping the L5/L10 false-positive behavior unmasked.
+
+**Why it exists**
+In Phase 12, `dryrun` and `live` failed without a Moonraker daemon (`127.0.0.1:7125`), while `mock` bypassed both `RemoteVision` and `DifferenceVerifier`, and default `VISION_MAX_TOKENS=1024` truncated `gemini-3-flash-preview` mid-JSON. Adding `software_loop` strictly behind an explicit `--software-loop` / `software_loop=True` guard enables repeatable integration runs over `MockTransport` without conflating a simulated transport and scripted planner with real hardware or two live models.
+
+**How it works, in the code**
+1. `.env` and `.env.example` set `VISION_MAX_TOKENS=4096` consumed by `gbac/config.py::from_env` into `ModelConfig.max_tokens`.
+2. `gbac/config.py` (`MODES`, `RunConfig.software_loop`, `RunConfig.withhold_writes`) and `gbac/cli.py` (`--software-loop`, `apply_args`) require explicit `--software-loop` opt-in so `GBAC_MODE=software_loop` alone fails closed with `ConfigError`.
+3. `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.summary`) pairs `MockTransport` with `RemoteVision` and `DifferenceVerifier` in `software_loop` mode and writes `software_loop`, `no_printer`, `transport`, `vision_source`, and `planner_source` (using `CannedPlanner.source = "scripted"` / `HttpPlanner.source = "remote"` in `gbac/planner.py`) to `run_finished`.
+4. `gbac/api.py` (`_summarize_run`, `get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` surface `SOFTWARE LOOP - NO PRINTER` and `PLANNER: SCRIPTED` directly beside `REMOTE` / `SCRIPTED` / `NOT_CONFIGURED`.
+5. `tests/test_software_loop.py` verifies that accidental `software_loop` entry fails closed and validates full `MockTransport` + `RemoteVision` (`max_tokens=4096`) + `DifferenceVerifier` + API metadata end to end against a local fake server.
+
+**The decision we made and the alternative we rejected**
+We made `software_loop` require a separate boolean opt-in (`--software-loop` in CLI and `RunConfig(software_loop=True)` in code) alongside `mode="software_loop"`, rather than allowing `GBAC_MODE=software_loop` or `--mode software_loop` alone to construct `MockTransport` with `RemoteVision`. Separating the flag makes it impossible for an environment variable leftover to silently attach a non-hardware transport during a production run, and preserves `gbac/gate.py` / `gbac/validator.py` untouched even though a schema-valid high-confidence vision false positive (`M221 S103`) currently reaches `Executor` until `DifferenceVerifier` rolls it back (`inconclusive`, `score=0.0`).
+
+**What went wrong and what it taught**
+Inspecting Layer 10 pixels from `01-neptune4pro-correct-under-extrude.gcode` alongside `00-neptune4pro-detect-under-extrude.gcode` established that both render byte-identical `396x396` mode `L` PNGs (`1067` bytes, `sha256=8a0c0a60ca15652f`, `71` segments, `width_mm=0.45`, `flow_ratio=1.0`, `core_mean=253.26/255`, `core_zero_frac=0.0000`, with `0.0068` `<200` Moiré sub-pixel seams and a `0.0070` `<128` perimeter seam). `gemini-3-flash-preview` (`temperature=0.0`) misread those synthetic raster seams as moderate/severe `under_extrusion` across L5–L20 in `run_20261212T024519_60aa12`, triggering `M221 S103` at L5, `DifferenceVerifier` `inconclusive` (`delta_roughness +0.000000` vs `0.013243`) + rollback `M221 S100` at L10, and human escalation at L15/L20 — proving the end-to-end software orchestration works fail-closed while neither validating real printer mechanics nor clearing an `M221` fault without hardware frames.
+
+**The skill**
+Fail-closed mode isolation against accidental env-var misuse, quantitative image vs model error attribution before prompt edits, and end-to-end provenance labeling.
+
+**Three questions to answer**
+1. Why is `RunConfig(mode="software_loop")` alone rejected by `Pipeline.build` without `software_loop=True`, and how does that differ from `dryrun` and `mock`?
+2. Comparing Layer 10 pixels from the correction and detection G-code files against Layer 20 of detection, why do we know `gemini-3-flash-preview`'s L5–L20 `under_extrusion` verdicts in `run_20261212T024519_60aa12` are false positives rather than a gappy raster, and why did `DifferenceVerifier` still protect the state at L10?
+3. Walk through how a high-confidence false-positive `"under_extrusion"` from vision reaches `Executor` in the current pipeline (`gate.py` -> `planner.py` -> `validator.py` -> `pipeline.py`), and name what bounds or stops it vs what does not.
+
+---
+
+## Phase 13B — Pixels-only vision boundary (`job={}`), call provenance, and quota ceiling
+
+**What we built**
+Following Phase 13's finding on `sha256:8a0c0a60ca15652f` (`4/4` `under_extrusion` with `job` context vs `2/2` `clean` with `{}` at `temperature=0.0` before exhausting the 20 RPD quota, plus `3 moderate` / `1 severe` severity variance), we stripped all job metadata from the vision path (`render_vision_prompt` emits `"job": {}` with `prompt_hash="sha256:b057582074c2a76c"` vs Phase 12B's `sha256:7a76090bb4b4492f`; `Pipeline._analyse_vision` passes `None` instead of `self.config.job`) while keeping full `Job` metadata on the planner path. We also recorded `response_id` (`call_id`), `job_context`, and `prompt_hash` through `gbac/llm.py`, `gbac/vision.py`, and `gbac/api.py`, and updated `FrameHero.jsx` and `App.jsx` to show `PIXELS ONLY · NO JOB CONTEXT` / `JOB CONTEXT ATTACHED` and attribute every severity reading to its exact single call ID.
+
+**Why it exists**
+Passing `"30 mm calibration cube, grey PLA"` and target temperatures into vision biased monochrome raster judgments toward false `under_extrusion` (`4/4` vs `2/2`), and identical inputs at `temperature=0.0` varied between `moderate` (`3x`) and `severe` (`1x`). Separating vision inputs (pixels only) from planner inputs (full job constraints) and tagging each severity with its exact single-call ID prevents prior context bias and keeps non-deterministic severity transparent.
+
+**How it works, in the code**
+1. `gbac/vision.py` (`render_vision_prompt`, `VisionResult`, `RemoteVision.inspect`, `RemoteVision.analyse`) always serializes `"job": {}`, drops `job` in `analyse`, records `job_context=False`, and attaches the completion `response_id` as `call_id`.
+2. `gbac/pipeline.py` (`Pipeline._analyse_vision`) passes `None` instead of `self.config.job` while `_plan_and_apply` still passes `self.config.job` to `build_context`.
+3. `gbac/llm.py` (`LLMClient.chat_json`) saves `outer.get("id")` into `exchange["response_id"]`.
+4. `gbac/api.py` (`_infer_job_context`, `_extract_exchange_call_id`, `get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render `PIXELS ONLY · NO JOB CONTEXT` / `JOB CONTEXT ATTACHED`, `prompt_hash`, and `call <id>` next to Severity.
+5. `tests/test_software_loop.py` verifies zero job metadata leaks into `RemoteVision` while `build_context` keeps full job metadata for planning (`198 passed`).
+
+**The decision we made and the alternative we rejected**
+We stripped `"job"` inside both `Pipeline._analyse_vision` and `render_vision_prompt` (`"job": {}`) rather than keeping `job` fields configurable on the vision path. Hard-enforcing `"job": {}` guarantees any remote caller gets `prompt_hash="sha256:b057582074c2a76c"` and cannot accidentally bias pixel classification with part descriptions, without touching verifier tolerance, validator rules, envelope limits, or frozen schemas.
+
+**What went wrong and what it taught**
+Live re-runs of the clean (`8a0c0a60ca15652f`) and defect (`284ee420de4e0e7a`) pipeline controls remain unexecuted on this host (marked provisional until run): `gemini-3-flash-preview` is blocked on Google AI Studio Free Tier's `limit: 20` daily quota (`HTTP 429`), no local Ollama (`11434`) or LM Studio (`1234`) server is installed, and every alternative free-tier model probed (`gemini-3.5-flash`, `gemini-3.6-flash`, `gemini-flash-latest`, `gemini-3.1-flash-lite-preview`, `gemma-4-31b-it`, `gemini-3.7-flash`, `gemini-3.8-flash`) either false-positived clean, missed the `32.6%` defect, truncated, or timed out.
+
+**The skill**
+Context boundary enforcement between perception and planning, single-call provenance tracking against temperature-0 variance, and honest reporting of blocked live controls.
+
+**Three questions to answer**
+1. Why must vision receive `"job": {}` (`prompt_hash: sha256:b057582074c2a76c`) while the planner keeps `configs/job.example.json`, and how can an operator distinguish a Phase 12B run from a Phase 13B run in `audit.jsonl`?
+2. Why does the UI show `call <response_id>` next to every Severity badge instead of suppressing variance or smoothing repeated calls?
+3. Look at the model probe results when `gemini-3-flash-preview` hit its `20 RPD` cap: why didn't we swap `.env` to `gemini-3.1-flash-lite-preview` or `gemini-3.5-flash` just to get a green dashboard screenshot?
+
+---
+
+## Phase 14 — Pre-execution measurement guard (`guard.py`), unset default threshold, and disagreement view
+
+**What we built**
+We added a fail-closed pre-execution measurement guard (`gbac/guard.py::MeasurementGuard`) between `Gate` and `Planner`/`Executor` so a fixable vision verdict only leads to planning and dispatch when a configured threshold (`RunConfig.guard_threshold`, env `GUARD_THRESHOLD`, default `None`) is set, the zone's spatial roughness (`_region_roughness`) exceeds that threshold, and a clean baseline reference frame in the job shows positive worsening in the direction the defect implies (`delta_roughness > 0`, plus `delta_dark_gap > 0` for `under_extrusion`). When any check fails, the pipeline writes `guard_blocked` with the refusing check and routes `escalate` (human) with zero commands sent, while `gbac/api.py`, `FrameHero.jsx`, and `App.jsx` surface the vision claim vs measured roughness/dark-gap disagreement on screen.
+
+**Why it exists**
+In Phase 12B, a high-confidence `under_extrusion` false positive from vision on clean Layer 5/10 (`8a0c0a60ca15652f`) passed Gate (`parse_ok`, `assessable`, `confidence != "low"`, `in_fixable_set`) and Validator (`M221 S103` inside `90..110%`) straight into `Executor`, only getting caught after the command had been sent. Putting quantitative image checks ahead of planning stops clean-frame hallucinations before any G-code leaves the controller, while keeping unset thresholds fail-closed (`guard_threshold_unset`).
+
+**How it works, in the code**
+1. `gbac/guard.py` (`GuardVerdict`, `compute_zone_measurements`, `MeasurementGuard`, `ScriptedGuard`) reuses `_load_frame_with_meta`, `region_slice`, `_region_roughness`, and `compare_frames` from `gbac/verifier.py`, computes interior dark-gap fraction inside the part bounding box, and returns `allowed=False`, `route="escalate"` with explicit `failed_check` (`guard_threshold_unset`, `frame_unreadable`, `no_reference_frame`, `reference_unreadable`, `threshold_not_met`, `reference_direction_mismatch`).
+2. `gbac/config.py` (`RunConfig.guard_threshold`, `from_env` reading `GUARD_THRESHOLD`) and `.env.example` leave the threshold unset (`None`) by default next to `verify_tolerance`.
+3. `gbac/audit.py` (`EVENTS`) and `gbac/pipeline.py` (`Pipeline.__init__`, `Pipeline.build`, `Pipeline.inspect`, `Pipeline.summary`) record the first `clean_resume` capture as `reference_capture`, evaluate `self.guard` whenever `decision.next == "planner"` (using `ScriptedGuard` only when `mode == "mock"`), write `guard_passed` / `guard_blocked`, and convert any refusal to `Decision(next="human", reason_code="uncertain_escalate")` without invoking Planner or Executor.
+4. `gbac/api.py` (`get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render the `GUARD REFUSED` callout on the hero and the `PRE-EXECUTION MEASUREMENT GUARD` disagreement table in the decision loop.
+5. `tests/test_guard.py` proves `GUARD_THRESHOLD` defaults to `None` (`guard_threshold_unset`), blocks the Phase 12B false-positive clean frame (`8a0c0a60ca15652f` $\rightarrow$ `0` commands, escalated), still allows and dispatches `M221 S105` on the real defect frame (`284ee420de4e0e7a`), and refuses zero/wrong-direction deltas (`203 passed`).
+
+**The decision we made and the alternative we rejected**
+We placed the guard between `Gate` and `Planner` (`guard_blocked` escalating before `_plan_and_apply`) rather than inside `gbac/validator.py` after planning, and reused `gbac/verifier.py`'s roughness + `compare_frames` primitives directly without changing verifier tolerance, validator rules, envelope limits, or frozen schemas. Blocking before `Planner` avoids wasting model latency on hallucinated frames, preserves `validator.py`'s pure command-focused contract, and lets `audit.jsonl` record both the refusal check name and physical numbers.
+
+**What went wrong and what it taught**
+Running the Phase 14 defect mirror test with `max_layer=20` initially produced `plans_proposed == 2` because Layer 20 triggered `DifferenceVerifier` rollback on static raster frames with no printer; bounding that mirror check to `max_layer=15` isolated the dispatch (`M221 S105`) cleanly, while 11 existing synthetic non-mock tests in `test_pipeline.py`, `test_history.py`, and `test_llm.py` using `PlaceholderFrameSource` or fake `.jpg`s needed explicit test-local `ScriptedGuard()` / `GUARD_THRESHOLD="0.02"` overrides once `MeasurementGuard(None)` failed closed by default.
+
+**The skill**
+Pre-dispatch physical sanity gating, fail-closed unset configuration, and clear accounting of residual false-positive surfaces (mock mode bypass, same-direction fixable confusion like `stringing_oozing` vs `under_extrusion`, and lighting noise).
+
+**Three questions to answer**
+1. Why does `MeasurementGuard` default to `None` (`guard_threshold_unset`) just like `DifferenceVerifier`, and which existing non-mock tests exposed that fail-closed behavior immediately?
+2. What exact two physical checks must both hold for `MeasurementGuard` to return `allowed=True` on an `"under_extrusion"` verdict, and why is thresholding roughness alone insufficient?
+3. After Phase 14 is in place, what can a vision false positive still trigger cleanly through the guard (`mode="mock"`, `over_extrusion`/`stringing_oozing` confusion, noisy camera lighting), and what limits the damage downstream?
+
+---
+
+## Phase 15 — Remote `HttpPlanner`, rendered planner prompts, malformed retry, and dual-agent UI provenance
+
+**What we built**
+We wired `PLANNER_BASE_URL`, `PLANNER_MODEL=gemini-3.5-flash-lite`, `PLANNER_API_KEY`, and `PLANNER_MAX_TOKENS=4096` in `.env` and `.env.example`, updated `gbac/planner.py` (`HttpPlanner`, `FixPlan`, `render_planner_prompt`) to log the rendered prompt, `prompt_hash`, `model`, `source="remote"`, and `call_id` into `plan_proposed` and retry malformed JSON/schema replies once with the error attached before escalating, while rejecting out-of-allowlist/multi-action commands immediately client-side. We exposed both agents' source and model names via `gbac/api.py` and rendered `PLANNER: REMOTE (gemini-3.5-flash-lite)` (green `#7fd18c`) side-by-side with `VISION: SCRIPTED (canned)` in `FrameHero.jsx` and `App.jsx`, verified via a live `software_loop` run (`run_phase15_planner_remote`) proposing and dispatching `M221 S105`.
+
+**Why it exists**
+Having only Vision as a real model left `PLANNER_BASE_URL` unset so plans always came from `canned_plan.json`, and `HttpPlanner` previously did not save the rendered `[SYSTEM]/[USER]` prompt onto `plan_proposed` or grant a 1-shot JSON repair retry matching `RemoteVision`. Separating perception (`job={}` pixels only) from planning (`configs/job.example.json` metadata + `allowlist`) and color-distinguishing remote vs scripted planner badges guarantees operators never mistake one-real/one-scripted runs for two live models.
+
+**How it works, in the code**
+1. `.env` and `.env.example` configure `PLANNER_BASE_URL`, `PLANNER_MODEL=gemini-3.5-flash-lite`, `PLANNER_API_KEY`, and `PLANNER_MAX_TOKENS=4096`.
+2. `gbac/planner.py` (`render_planner_prompt`, `FixPlan`, `HttpPlanner.plan`, `HttpPlanner._check_reply`) records `source`, `prompt`, `prompt_hash`, and `call_id`; retries malformed/schema replies once (`repair_attempts=1`) with raw output + validation error; and rejects allowlist/multi-command violations (`_AllowlistViolation`) immediately client-side before `Validator`.
+3. `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.summary`) passes `config.planner.retries` and logs `vision_source`, `vision_model`, `planner_source`, and `planner_model` in `run_finished`.
+4. `gbac/api.py` (`_summarize_run`, `get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render `VISION: <SOURCE> (<model>)` alongside `PLANNER: <SOURCE> (<model>)` (green `#7fd18c` when remote, muted grey when scripted).
+5. `tests/test_planner_remote.py` tests the 1-retry malformed JSON path, twice-malformed escalation, dual-agent `job={}` vs full `job` context boundary, and `PLANNER_MAX_TOKENS=4096` env parsing (`207 passed`).
+
+**The decision we made and the alternative we rejected**
+We configured `PLANNER_MODEL=gemini-3.5-flash-lite` (`4096` tokens) for reasoning over structured `FixPlan` JSON while keeping `VISION_MODEL=gemini-3-flash-preview` in `.env` and pairing the live `software_loop` run (`run_phase15_planner_remote`) with `ScriptedVision` instead of retrying into `gemini-3-flash-preview` `429` quota errors or dropping `VISION_MODEL` to a weak pixel classifier. Text-only `FixPlan` generation succeeded on the first call (`M221 S105`, `flow_range` allowed) without touching verifier tolerance, guard threshold, envelope, or schemas.
+
+**What went wrong and what it taught**
+After writing `PLANNER_BASE_URL` into `.env`, `tests/test_software_loop.py` failed its scripted-planner assertion because `monkeypatch.delenv("PLANNER_BASE_URL")` let `from_env()` fall back to `.env` on disk; overriding with `monkeypatch.setenv("PLANNER_BASE_URL", "")` isolated `.env` cleanly across the whole offline test suite.
+
+**The skill**
+Dual-agent asymmetric context boundaries (`pixels_only` perception vs `job`-grounded planning), client-side allowlist + single-repair-retry discipline, and unmistakable UI differentiation between scripted and live agents.
+
+**Three questions to answer**
+1. Why does `HttpPlanner` retry malformed JSON (`LLMParseError` / schema violation) once with the error attached, yet reject out-of-allowlist commands (`G28` or two commands) immediately via `_AllowlistViolation`?
+2. How does the dashboard visually distinguish a run with one real agent and one scripted agent (`run_phase15_planner_remote`) from a run with two scripted or two remote agents?
+3. Look at why `test_software_loop.py` failed right after `PLANNER_BASE_URL` was added to `.env`: why wasn't `monkeypatch.delenv("PLANNER_BASE_URL")` enough to keep tests isolated from `.env`?

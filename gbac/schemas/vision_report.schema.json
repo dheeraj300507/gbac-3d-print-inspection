@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/vision_report.schema.json",
+  "title": "VisionReport",
+  "description": "The vision model's whole reply. Passed to vLLM as response_format json_schema, so every field is required and no extra field is allowed. There is no layer field: the layer comes from capture metadata.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "assessable",
+    "primary_class",
+    "also_visible",
+    "severity",
+    "confidence",
+    "region",
+    "location",
+    "evidence",
+    "hypotheses",
+    "temporal",
+    "image_limits",
+    "summary"
+  ],
+  "properties": {
+    "assessable": {
+      "type": "boolean",
+      "description": "False when the surface cannot be judged: blurred, blocked, badly lit, not visible."
+    },
+    "primary_class": {
+      "enum": [
+        "under_extrusion",
+        "over_extrusion",
+        "stringing_oozing",
+        "warping_detachment",
+        "spaghetti",
+        "clean"
+      ]
+    },
+    "also_visible": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "enum": [
+          "under_extrusion",
+          "over_extrusion",
+          "stringing_oozing",
+          "warping_detachment",
+          "spaghetti",
+          "clean"
+        ]
+      }
+    },
+    "severity": {"enum": ["none", "minor", "moderate", "severe"]},
+    "confidence": {"enum": ["high", "medium", "low"]},
+    "region": {
+      "enum": ["top_left", "top_right", "bottom_left", "bottom_right", "center", "full"]
+    },
+    "location": {"type": "string", "maxLength": 80},
+    "evidence": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+    "hypotheses": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "temporal": {"enum": ["new", "persistent", "improving", "worsening", "unknown"]},
+    "image_limits": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "summary": {"type": "string", "maxLength": 200}
+  }
+}

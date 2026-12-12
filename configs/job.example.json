@@ -1,0 +1,9 @@
+{
+  "object_description": "30 mm calibration cube, grey PLA",
+  "filament": "PLA",
+  "layer_height_mm": 0.2,
+  "total_layers": 250,
+  "hotend_target_c": 205.0,
+  "bed_target_c": 60.0,
+  "part_bounds_mm": null
+}

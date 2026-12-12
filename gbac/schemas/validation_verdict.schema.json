@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/validation_verdict.schema.json",
+  "title": "ValidationVerdict",
+  "description": "Node 6's output. Plain code, never a model. allowed is plan level and all or nothing. One commands entry per command, allowed or not, each carrying the rule that decided it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "plan_id",
+    "layer",
+    "allowed",
+    "commands",
+    "failed_rule",
+    "failed_reason",
+    "replan_allowed"
+  ],
+  "properties": {
+    "plan_id": {"type": "string"},
+    "layer": {"type": "integer"},
+    "allowed": {"type": "boolean"},
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "index",
+          "raw",
+          "family",
+          "parsed_value",
+          "allowed",
+          "rule",
+          "reason",
+          "resulting_value"
+        ],
+        "properties": {
+          "index": {"type": "integer"},
+          "raw": {"type": "string"},
+          "family": {"type": ["string", "null"]},
+          "parsed_value": {"type": ["number", "null"]},
+          "allowed": {"type": "boolean"},
+          "rule": {"type": "string"},
+          "reason": {"type": "string"},
+          "resulting_value": {"type": ["number", "null"]}
+        }
+      }
+    },
+    "failed_rule": {"type": ["string", "null"]},
+    "failed_reason": {"type": ["string", "null"]},
+    "replan_allowed": {"type": "boolean"}
+  }
+}

@@ -1,0 +1,465 @@
+"""Tests for rasterized frame persistence and the read-only local run API."""
+
+from __future__ import annotations
+
+import io
+import json
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from PIL import Image
+
+from gbac.api import compute_accuracy, create_server, get_run_detail, list_runs
+from gbac.config import Job, RunConfig
+from gbac.pipeline import Pipeline
+from gbac.vision import CannedVision
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_audit(run_dir: Path, events: list[dict]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(event) for event in events]
+    (run_dir / "audit.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_png_bytes(path: Path) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("L", (45, 45), color=180)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    data = buf.getvalue()
+    path.write_bytes(data)
+    return data
+
+
+def _http_get_json(url: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+
+def _http_request(url: str, *, method: str) -> tuple[int, bytes, str]:
+    req = urllib.request.Request(
+        url,
+        method=method,
+        data=b"{}" if method in {"POST", "PUT", "PATCH"} else None,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read(), resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(), exc.headers.get("Content-Type", "")
+
+
+def _sample_events(run_id: str, *, frames_recorded: bool = False) -> list[dict]:
+    return [
+        {
+            "ts": "2026-12-11T04:51:17Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "capture",
+            "event": "layer_captured",
+            "mode": "mock",
+            "payload": {
+                "run_id": run_id,
+                "layer": 20,
+                "captured_at": "2026-12-11T04:51:17Z",
+                "mode": "mock",
+                "images": {
+                    "top": {
+                        "path": f"runs/{run_id}/frames/20.png" if frames_recorded else None,
+                        "bytes": 1234 if frames_recorded else 0,
+                        "status": "present" if frames_recorded else "not_recorded",
+                        "source": "raster" if frames_recorded else "none",
+                    }
+                },
+                "state": {
+                    "print_time": 120.5,
+                    "hotend_temperature": 205.0,
+                    "hotend_target": 205.0,
+                    "extrude_factor": 1.0,
+                    "speed_factor": 1.0,
+                    "z_offset_mm": 0.0,
+                },
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:18Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "vision",
+            "event": "vision_result",
+            "model": "canned",
+            "mode": "mock",
+            "payload": {
+                "layer": 20,
+                "model": "canned",
+                "parse_ok": True,
+                "parse_error": None,
+                "failure_reason": None,
+                "latency_ms": 140,
+                "report": {
+                    "assessable": True,
+                    "primary_class": "under_extrusion",
+                    "region": "center",
+                    "severity": "minor",
+                    "confidence": "high",
+                },
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:18Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "gate",
+            "event": "gate_verdict",
+            "mode": "mock",
+            "payload": {"layer": 20, "route": "plan", "defect_class": "under_extrusion"},
+        },
+        {
+            "ts": "2026-12-11T04:51:19Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "planner",
+            "event": "plan_proposed",
+            "model": "canned",
+            "mode": "mock",
+            "payload": {
+                "plan_id": "plan_0020_1",
+                "layer": 20,
+                "decision": "plan",
+                "commands": ["M221 S105"],
+                "rationale": "Increase flow slightly",
+                "fix_layer": 25,
+                "model": "canned",
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:19Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "validator",
+            "event": "command_validated",
+            "mode": "mock",
+            "payload": {
+                "plan_id": "plan_0020_1",
+                "layer": 20,
+                "allowed": True,
+                "failed_rule": None,
+                "failed_reason": None,
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:20Z",
+            "run_id": run_id,
+            "layer": 20,
+            "stage": "executor",
+            "event": "command_sent",
+            "mode": "mock",
+            "payload": {"command": "M221 S105", "ok": True},
+        },
+        {
+            "ts": "2026-12-11T04:51:25Z",
+            "run_id": run_id,
+            "layer": 25,
+            "stage": "capture",
+            "event": "layer_captured",
+            "mode": "mock",
+            "payload": {
+                "run_id": run_id,
+                "layer": 25,
+                "captured_at": "2026-12-11T04:51:25Z",
+                "mode": "mock",
+                "images": {
+                    "top": {
+                        "path": None,
+                        "bytes": 0,
+                        "status": "not_recorded",
+                        "source": "none",
+                    }
+                },
+                "state": None,
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:26Z",
+            "run_id": run_id,
+            "layer": 25,
+            "stage": "verifier",
+            "event": "fix_verified",
+            "mode": "mock",
+            "payload": {
+                "plan_id": "plan_0020_1",
+                "layer": 25,
+                "before_layer": 20,
+                "after_layer": 25,
+                "verdict": "better",
+                "score": None,
+                "tolerance_used": "scripted",
+                "reason": "mocked",
+                "defect_class": "under_extrusion",
+                "region": "center",
+            },
+        },
+        {
+            "ts": "2026-12-11T04:51:30Z",
+            "run_id": run_id,
+            "layer": None,
+            "stage": "supervisor",
+            "event": "run_finished",
+            "mode": "mock",
+            "payload": {
+                "run_id": run_id,
+                "frames_recorded": frames_recorded,
+                "layers_inspected": [20, 25],
+                "human_flags": 0,
+                "safety_flags": [],
+            },
+        },
+    ]
+
+
+def test_list_runs_and_run_detail_preserve_missing_fields(tmp_path: Path) -> None:
+    run_id = "run_20261211T045117_sample"
+    run_dir = tmp_path / run_id
+    _write_audit(run_dir, _sample_events(run_id, frames_recorded=False))
+
+    runs = list_runs(tmp_path)
+    assert len(runs) == 1
+    assert runs[0]["run_id"] == run_id
+    assert runs[0]["defect_classes"] == ["under_extrusion"]
+    assert runs[0]["final_outcome"] == "completed"
+    assert runs[0]["layer_count"] == 2
+    assert runs[0]["frames_recorded"] is False
+    assert runs[0]["has_ground_truth"] is False
+
+    detail = get_run_detail(tmp_path, run_id)
+    assert detail["frames_recorded"] is False
+    layer20 = next(item for item in detail["layers"] if item["layer"] == 20)
+    assert layer20["frame"]["available"] is False
+    assert layer20["frame"]["url"] is None
+    assert layer20["frame"]["status"] == "not_recorded"
+    assert layer20["vision"]["defect_class"] == "under_extrusion"
+    assert layer20["plan"]["commands"] == ["M221 S105"]
+    assert layer20["command_sent"] == ["M221 S105"]
+
+    layer25 = next(item for item in detail["layers"] if item["layer"] == 25)
+    assert layer25["verifier"]["score"] is None
+    assert layer25["printer_state"] is None
+
+
+def test_rasterizer_pipeline_writes_byte_identical_png_for_vision_and_api(
+    tmp_path: Path,
+) -> None:
+    gcode_file = ROOT / "fixtures" / "frames" / "00-neptune4pro-detect-under-extrude.gcode"
+    empty_frames = tmp_path / "empty_frames"
+    empty_frames.mkdir()
+    runs_dir = tmp_path / "runs"
+
+    config = RunConfig(
+        mode="mock",
+        job=Job.load(ROOT / "configs" / "job.example.json"),
+        frames_dir=empty_frames,
+        gcode_path=gcode_file,
+        runs_dir=runs_dir,
+        envelope_path=ROOT / "configs" / "envelope.json",
+        inspect_every_layers=5,
+        fix_delay_layers=5,
+    )
+    run_id = "run_raster_real"
+    pipeline = Pipeline.build(config, run_id=run_id)
+
+    vision_seen_bytes: dict[int, bytes] = {}
+    base_vision = CannedVision(ROOT / "fixtures" / "canned_vision.json")
+
+    class SpyVision:
+        model = "spy-canned"
+
+        def analyse(self, bundle, job=None):
+            vision_seen_bytes[bundle.layer] = bundle.top_bytes
+            return base_vision.analyse(bundle, job)
+
+    pipeline.vision = SpyVision()
+    summary = pipeline.run(max_layer=20)
+
+    assert summary["frames_recorded"] is True
+    assert summary["layers_inspected"] == [5, 10, 15, 20]
+
+    server = create_server(runs_dir, port=0)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://{host}:{port}"
+
+    try:
+        sizes: set[tuple[int, int]] = set()
+        for layer in (5, 10, 15, 20):
+            disk_path = runs_dir / run_id / "frames" / f"{layer}.png"
+            assert disk_path.is_file()
+            disk_bytes = disk_path.read_bytes()
+            assert disk_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+            with Image.open(io.BytesIO(disk_bytes)) as img:
+                assert img.mode == "L"
+                sizes.add(img.size)
+
+            status, served_bytes, content_type = _http_request(
+                f"{base}/api/runs/{run_id}/frames/{layer}.png", method="GET"
+            )
+            assert status == 200
+            assert content_type.startswith("image/png")
+            # Byte-for-byte identity across vision input, saved PNG, and served PNG.
+            assert vision_seen_bytes[layer] == disk_bytes
+            assert served_bytes == disk_bytes
+
+        # Fixed job-wide dimensions across every inspected layer.
+        assert len(sizes) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_job_without_extrusion_path_writes_no_frames_and_api_returns_404(
+    tmp_path: Path,
+) -> None:
+    empty_frames = tmp_path / "empty_frames"
+    empty_frames.mkdir()
+    travel_only_gcode = tmp_path / "no_extrude.gcode"
+    travel_only_gcode.write_text(";LAYER_CHANGE\nG0 X10 Y10 F3000\nG0 X20 Y20\n", encoding="utf-8")
+
+    runs_dir = tmp_path / "runs"
+    for idx, gcode in enumerate((None, travel_only_gcode)):
+        run_id = f"run_no_path_{idx}"
+        config = RunConfig(
+            mode="mock",
+            job=Job.load(ROOT / "configs" / "job.example.json"),
+            frames_dir=empty_frames,
+            gcode_path=gcode,
+            runs_dir=runs_dir,
+            envelope_path=ROOT / "configs" / "envelope.json",
+            inspect_every_layers=5,
+        )
+        summary = Pipeline.build(config, run_id=run_id).run(max_layer=5)
+        assert summary["frames_recorded"] is False
+        assert not (runs_dir / run_id / "frames").exists()
+        assert list((runs_dir / run_id).glob("*.jpg")) == []
+
+    server = create_server(runs_dir, port=0)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://{host}:{port}"
+
+    try:
+        status, runs_payload = _http_get_json(f"{base}/api/runs")
+        assert status == 200
+        assert all(item["frames_recorded"] is False for item in runs_payload["runs"])
+
+        status, err_payload = _http_get_json(f"{base}/api/runs/run_no_path_0/frames/5.png")
+        assert status == 404
+        assert err_payload["error"] == "frame_not_recorded"
+        assert err_payload["frames_recorded"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_accuracy_empty_state_never_infers_ground_truth(tmp_path: Path) -> None:
+    run_id = "run_no_gt"
+    _write_audit(tmp_path / run_id, _sample_events(run_id))
+
+    accuracy = compute_accuracy(tmp_path)
+    assert accuracy["has_ground_truth"] is False
+    assert accuracy["runs_total"] == 1
+    assert accuracy["runs_with_ground_truth"] == 0
+    assert accuracy["classes"] == []
+
+
+def test_accuracy_with_ground_truth_manifest(tmp_path: Path) -> None:
+    run1 = tmp_path / "run_1"
+    _write_audit(run1, _sample_events("run_1"))
+    (run1 / "ground_truth.json").write_text(
+        json.dumps(
+            {
+                "layers": {
+                    "20": {"defect_class": "under_extrusion", "region": "center"},
+                    "25": {"defect_class": "stringing", "region": "top_left"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run2 = tmp_path / "run_2"
+    _write_audit(run2, _sample_events("run_2"))
+    (run2 / "ground_truth.json").write_text(
+        json.dumps(
+            {"seeded": [{"layer": 20, "defect_class": "under_extrusion", "region": "center"}]}
+        ),
+        encoding="utf-8",
+    )
+
+    accuracy = compute_accuracy(tmp_path)
+    assert accuracy["has_ground_truth"] is True
+    assert accuracy["runs_total"] == 2
+    assert accuracy["runs_with_ground_truth"] == 2
+
+    by_class = {entry["defect_class"]: entry for entry in accuracy["classes"]}
+    assert by_class["under_extrusion"]["runs_count"] == 2
+    assert by_class["under_extrusion"]["detection_rate"] == 1.0
+    assert by_class["under_extrusion"]["avg_latency_ms"] == 140.0
+    assert by_class["stringing"]["detection_rate"] == 0.0
+    assert by_class["stringing"]["avg_latency_ms"] is None
+
+
+def test_http_server_endpoints_and_read_only_methods(tmp_path: Path) -> None:
+    run_id = "run_http"
+    run_dir = tmp_path / run_id
+    _write_audit(run_dir, _sample_events(run_id, frames_recorded=True))
+    expected_png = _write_png_bytes(run_dir / "frames" / "20.png")
+
+    server = create_server(tmp_path, port=0)
+    host, port = server.server_address
+    assert host == "127.0.0.1"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://{host}:{port}"
+
+    try:
+        status, runs_payload = _http_get_json(f"{base}/api/runs")
+        assert status == 200
+        assert runs_payload["runs"][0]["frames_recorded"] is True
+
+        status, detail_payload = _http_get_json(f"{base}/api/runs/{run_id}")
+        assert status == 200
+        layer20 = next(item for item in detail_payload["layers"] if item["layer"] == 20)
+        assert layer20["frame"]["available"] is True
+        assert layer20["frame"]["url"] == f"/api/runs/{run_id}/frames/20.png"
+        assert "base64" not in json.dumps(detail_payload)
+
+        status, frame_bytes, content_type = _http_request(
+            f"{base}/api/runs/{run_id}/frames/20.png", method="GET"
+        )
+        assert status == 200
+        assert content_type.startswith("image/png")
+        assert frame_bytes == expected_png
+
+        status, missing_err = _http_get_json(f"{base}/api/runs/{run_id}/frames/25.png")
+        assert status == 404
+        assert missing_err["error"] == "frame_not_recorded"
+
+        status, _, _ = _http_request(f"{base}/api/runs/..%2F..%2Fetc", method="GET")
+        assert status == 404
+
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            status, body, _ = _http_request(f"{base}/api/runs", method=method)
+            assert status == 405
+            assert json.loads(body.decode("utf-8"))["error"] == "method_not_allowed"
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/fix_plan.schema.json",
+  "title": "FixPlanReply",
+  "description": "What the planner model returns. plan_id, layer, fix_layer, model and decoding are added by code, so they are not here. commands is capped at two, and an empty list is how a wait or escalate decision carries no command.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "diagnosis",
+    "commands",
+    "rationale",
+    "needs_human",
+    "expected_effect"
+  ],
+  "properties": {
+    "decision": {"enum": ["plan", "wait", "escalate_human"]},
+    "diagnosis": {"type": "string", "maxLength": 200},
+    "commands": {"type": "array", "maxItems": 2, "items": {"type": "string"}},
+    "rationale": {"type": "string", "maxLength": 300},
+    "needs_human": {"type": "boolean"},
+    "expected_effect": {"type": "string", "maxLength": 120}
+  }
+}

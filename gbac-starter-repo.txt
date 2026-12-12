@@ -1,0 +1,5195 @@
+# GBAC starter repo
+
+The whole repo in one file: 40 files, each with its path as a heading and its full
+contents below it. Create them top to bottom, or hand the whole file to `agy` and ask
+it to create the files. Every directory it needs is implied by a path.
+
+Nothing here touches a printer. The loop runs end to end with the vision and planner
+nodes returning canned JSON, so you can see it work before a model or a machine exists.
+
+    python -m pytest -q                          # 99 tests, all green
+    python -m gbac --mode mock --max-layer 30    # the loop, no hardware
+
+## Decisions taken, and why
+
+The three documents disagreed in places. Each one is settled here, once, and the rest
+of the repo follows the settlement.
+
+**1. Defect classes: six, exactly as the vision schema has them.** `under_extrusion`,
+`over_extrusion`, `stringing_oozing`, `warping_detachment`, `spaghetti`, `clean`.
+
+- `stringing` in the older routing prose means `stringing_oozing`. One name now.
+- `first_layer_issue` is dropped. It was never in the schema, so a schema-locked model
+  can never emit it, and a routing rule that names a class the model cannot produce is
+  dead code. The loop also starts inspecting after a baseline of good layers, so a
+  first-layer problem is outside its window. Adding it back is a schema change: the
+  enum, the routing table and the tests move together, or not at all.
+- Consequence worth knowing: `layer_shift` is not a class either. The simulator's
+  `layer_shift_01` scenario can only assert that the loop escalates, not that it names
+  the defect. If you want layer shift named, it is a seventh class and a schema change.
+
+**2. Confidence is the enum `high | medium | low`, and there is no numeric threshold.**
+The schema asks the model for a word. The written rules said "below 0.6" and the
+planner draft said "below 0.5", which are thresholds on a probability the model is
+never asked to produce. Guessing one would have been the wrong kind of precision. The
+rule is: `low` retakes once, then flags a human and stays paused. `medium` and `high`
+both proceed. If you later want a number, the schema gains a calibrated field and the
+gate reads it, in that order.
+
+**3. The plan field is `commands`, max two.** `action` is gone. One name, one meaning,
+and a test asserts that a reply using `action` fails the contract.
+
+**4. The contracts were silent in three places, so three fields are added and marked.**
+`ValidationVerdict.failed_reason` (so a refusal carries a readable reason, not a bare
+`false`), and two gate reasons: `pending_rollback_escalate` (the layer looks clean but a
+rollback is pending, which must never auto-resume) and `low_confidence_retake` (the
+design rule says low confidence retakes once, and the enum only had the escalate half).
+
+**5. One top-down camera in v1, and the capture shape survives it.** The contracts
+document still carries two views at 1280x960. The review brief marks a single fixed
+top-down camera as [FIXED], and the simulator spec's camera contract is one view at
+1920x1080. The capture bundle keeps its `images.front` key and records it as
+`not_configured`, so a second camera is a config change later, not a contract change.
+Resolution is config, default 1920x1080. See the confirm list below.
+
+**6. `M221 S` and `M220 S` are absolute percentages, so "cumulative" is the S value.**
+The validator compares S against the range, not a delta, because that is what the
+command does. Z offset accepts both `Z=` (absolute, which is what Klipper does) and
+`Z_ADJUST=` (relative), and checks each against the per-step and total limits.
+
+**7. The verifier refuses to invent a tolerance.** The design never fixed one. With no
+tolerance set, the answer is `inconclusive` with reason `tolerance_unset` and the
+supervisor flags a human. The mock loop uses a scripted verifier so the closed loop can
+be exercised, and that scripted verdict is labelled as a script everywhere it appears.
+
+**8. `dryrun` reads the printer and withholds every write.** Approved commands go to
+`runs/<id>/proposed.jsonl` for a person to apply. That is the brief's "agents propose, a
+human applies", made mechanical rather than advisory.
+
+## What he should confirm
+
+1. One camera or two. The repo builds for one; the contracts document still says two.
+2. Whether `layer_shift` should become a seventh vision class, given the simulator has
+   a scenario for it.
+3. The flow direction heuristic in `gbac/info.py`: under-extrusion proposes flow up,
+   over-extrusion and stringing propose flow down. That is a policy guess, marked as
+   one, and it only feeds `candidate_steps` as advice to the planner.
+4. The envelope numbers are still PROPOSED. Nothing here makes them approved, and
+   `live` mode is not safe until the technician signs them off.
+
+## What is deliberately not built
+
+The vision and planner stubs are fixtures. There is no WebSocket layer feed (the loop is
+driven by the layer number it is given). No SQLite `fix_attempts` table, no dashboard, no
+image decoding, no park macro generator. Each is named in the README and in the build
+brief so it cannot be mistaken for done.
+
+---
+
+Files follow in the order to create them. Paths are relative to the repo root.
+
+
+## `README.md`
+
+```markdown
+# GBAC: closed-loop defect detection and correction
+
+Starter repo for the Elegoo Neptune 4 class printer running Klipper and Moonraker.
+
+What works today: the whole loop runs end to end, with the vision and planner nodes
+returning canned JSON. No GPU, no camera, no printer, no Docker.
+
+## Run it
+
+    python -m gbac --mode mock --max-layer 30
+
+That writes an audit log to `runs/<run_id>/audit.jsonl` and prints a summary. In mock
+mode with no frames in `fixtures/frames/`, the capture node uses deterministic
+placeholder bytes and says so in the audit log (`"source": "placeholder"`). Nothing is
+measured from them.
+
+`--mode dryrun` needs a real Moonraker on `MOONRAKER_URL`: it reads the printer and
+withholds every write, writing the approved commands to `runs/<id>/proposed.jsonl`.
+`--mode live` sends. Point it at the simulator on `localhost:7125` first.
+
+## Test it
+
+    python -m pytest -q
+
+The suite must be green before you change anything. It is the only thing that tells
+you a change did not break the safety envelope.
+
+## What is where
+
+| Path | What it is |
+|---|---|
+| `BUILD_BRIEF.md` | What each node does, what it must never do, and the invariants. Read this before editing anything. |
+| `configs/envelope.json` | The safety envelope as data. PROPOSED, not approved. |
+| `configs/job.example.json` | Job metadata the vision prompt and the planner need. |
+| `gbac/schemas/` | The three JSON contracts: vision report, fix plan, validation verdict. |
+| `gbac/validator.py` | Node 6. Pure functions, no I/O, refuses and never clamps. |
+| `gbac/moonraker.py` | Client over the ten-call endpoint subset. |
+| `gbac/pipeline.py` | The state machine that runs the loop. |
+| `gbac/nodes/` | One module per node. |
+
+## Dependencies
+
+Runtime: `requests` (Moonraker over HTTP), `jsonschema` (validate model replies against
+the same schema file the model is constrained by). Dev: `pytest`. Nothing else.
+
+`opencv` and `pillow` are deliberately absent: nothing decodes pixels yet. Add them when
+the verifier gets a real comparer.
+
+## What is NOT built yet
+
+- The vision and planner nodes are stubs returning canned JSON (`fixtures/`).
+- The verifier's tolerance is unset in the design, so `DifferenceVerifier` answers
+  `inconclusive` with reason `tolerance_unset` instead of guessing a number.
+- No WebSocket feed. The loop is driven by the layer number it is given, not by a
+  `printer.objects.subscribe` event. That is the first thing to add when it meets a
+  real print.
+- No dashboard, no SQLite `fix_attempts` table. `recent_attempts` is passed as an
+  empty list.
+- The mock transport in `gbac/mock_transport.py` is a test stub. No timing, accuracy
+  or API number may come from it.
+- `gbac/llm.py` and the `HttpVision` / `HttpPlanner` classes have not been run against
+  the serving endpoint. The request shape is the documented one; proving it is the
+  first job when the GPU box is available.
+```
+
+
+## `BUILD_BRIEF.md`
+
+```markdown
+# Build brief
+
+Written for a coding agent working in this repo, and for the three people reviewing
+its work. Short sentences, hard rules. If a change conflicts with anything here, the
+brief wins and the change is wrong.
+
+## What this system is
+
+A closed-loop monitor for an FDM printer. The printer pauses at chosen layers, a fixed
+top-down camera photographs the top layer, a vision model reports any defect, a planner
+proposes a small bounded correction, plain code checks that correction against a numeric
+envelope, and the correction is applied. Mechanical defects go to a human instead.
+
+The cost being minimised is the pause. Everything inside the pause is paid on every
+inspection, so nothing slow goes inside it.
+
+## The nine nodes
+
+Node 3 (the dual-model gate) is dropped in the current build: one vision model, no
+second check. Eight run.
+
+| # | Node | Kind | Does | Must never |
+|---|---|---|---|---|
+| 1 | Capture | code | On the pause, photograph the top layer and read printer state from Moonraker | Move the toolhead. Command anything. Guess the layer number |
+| 2 | Vision | VLM | Return one JSON object matching `gbac/schemas/vision_report.schema.json` | Output a layer number. Claim a correction worked. Output anything but the JSON object |
+| 3 | ~~Dual-model gate~~ | dropped | | |
+| 4 | Info agent | code | Assemble `PlannerContext` from live state, job metadata and the envelope | Write anything. Send G-code |
+| 5 | Planner | LLM | Propose at most two bounded commands, or escalate | Touch the printer. Invent a command outside `allowed_actions`. Exceed two commands |
+| 6 | Validator | code | Refuse any command outside the envelope, with a specific reason | Clamp, rewrite, reorder or drop a command. Call a model. Do I/O |
+| 7 | Executor | code | Send only commands the validator allowed in this same cycle | Send a command the validator refused. Send half a plan. Send anything in `dryrun` |
+| 8 | Verifier | code | Compare the defect region at the fix layer against the frame it was seen on | Claim `better` without a tolerance. Invent a tolerance |
+| 9 | Supervisor | LLM + code | Route between nodes, decide resume or human, write the audit log | Resume after a safety flag. Resume with a rollback pending. Override a code rule |
+
+## The safety envelope
+
+Numbers live in `configs/envelope.json`. They are PROPOSED and not approved. The system
+is dry run only until the lab technician signs them off.
+
+| Lever | Command | Range | Extra rule |
+|---|---|---|---|
+| Flow | `M221 S<n>` | 90 to 110 | absolute percent, so this is the cumulative value from print start |
+| Speed | `M220 S<n>` | 80 to 110 | absolute percent |
+| Hotend | `M104 S<n>` | within 15 C of the job target | never above 260 C |
+| Z offset | `SET_GCODE_OFFSET Z=<v>` or `Z_ADJUST=<d>` | 0.05 mm per step | 0.2 mm total from print start |
+| Everything else | | blocked | allowlist, not a blocklist |
+
+At most 2 commands per cycle. One active fix per defect class. All or nothing: if any
+command in a plan is refused, none are sent.
+
+## Invariants
+
+These are the rules a change must not break. Each one has a test.
+
+1. **The validator refuses, it never clamps.** A refused command comes back with a rule
+   name and a reason a person can read. It is never silently adjusted into range.
+2. **All or nothing.** `ValidationVerdict.allowed` is true only when every command in the
+   plan is allowed. The executor sends `verdict.commands` filtered to `allowed`, and that
+   filter is only safe because a partially allowed plan is never `allowed`.
+3. **Allowlist only.** A command family not in `envelope.allowlist` is refused, whatever
+   it does. There is no blocklist to fall through.
+4. **`assessable` is checked before `primary_class`.** A vision reply with
+   `assessable: false` is never read as clean. Neither is a reply that failed to parse.
+5. **Low confidence never authorises a fix.** It retakes once, then flags a human and
+   stays paused.
+6. **No auto-resume after a safety flag, and none with a rollback pending.**
+7. **The readback is the truth.** After any fix, `gcode_move.extrude_factor` (and the
+   other factors) are read back from Moonraker. `ok` from `gcode.script` and the
+   planner's own words are not evidence.
+8. **No model output is executed directly.** Every command string goes through
+   `gbac/validator.py` first, and the executor only ever sees the verdict.
+9. **`dryrun` writes nothing.** Reads are real, writes are withheld and written to
+   `runs/<id>/proposed.jsonl` for a person to apply.
+10. **Every decision is in the audit log.** One JSONL record per event, append only, no
+    rewriting history.
+
+## Field decisions (already reconciled, do not re-open)
+
+- Six vision classes, no `first_layer_issue`. `stringing` in older prose means
+  `stringing_oozing`.
+- `confidence` is the enum `high | medium | low`. There is no numeric threshold.
+- The plan field is `commands`, never `action`.
+- `layer` comes from capture metadata, never from the model.
+- `model` and `decoding` on a `FixPlan` are added by code, so they are not in
+  `fix_plan.schema.json`.
+
+## How to run it
+
+    python -m pytest -q                          # must be green
+    python -m gbac --mode mock --max-layer 30    # the loop, end to end, no hardware
+    python -m gbac --mode dryrun --max-layer 30  # real reads, writes withheld
+
+`--mode live` talks to whatever `MOONRAKER_URL` points at. Point it at the simulator on
+`localhost:7125` (simulator spec section 1.1), not at the printer.
+
+## How to add a node or change one
+
+1. Change the contract in `gbac/schemas/` first, or the dataclass in the node's module.
+2. Write the failing test in `tests/`.
+3. Make the smallest change that passes it.
+4. Run the whole suite. If a test you did not touch went red, you broke an invariant.
+
+## Where the truth lives
+
+- Contracts, field by field: `gbac/schemas/` and the dataclasses.
+- The envelope: `configs/envelope.json`, and nowhere else. Never hardcode a limit.
+- The printer's behaviour: Moonraker, always. Not a comment, not a mock.
+```
+
+
+## `pyproject.toml`
+
+```toml
+[project]
+name = "gbac"
+version = "0.1.0"
+description = "Closed-loop defect detection and correction for a Klipper FDM printer"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31",
+    "jsonschema>=4.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.setuptools.packages.find]
+include = ["gbac*"]
+
+[tool.setuptools.package-data]
+gbac = ["schemas/*.json"]
+```
+
+
+## `.env.example`
+
+```text
+# Copy to .env and edit. Nothing here is a secret.
+GBAC_MODE=mock
+MOONRAKER_URL=http://127.0.0.1:7125
+MOONRAKER_TIMEOUT_S=5
+CAMERA_TOP_URL=
+CAMERA_FRONT_URL=
+CAMERA_SETTLE_MS=500
+FRAMES_DIR=fixtures/frames
+RUNS_DIR=runs
+JOB_FILE=configs/job.example.json
+ENVELOPE_FILE=configs/envelope.json
+INSPECT_EVERY_LAYERS=5
+FIX_DELAY_LAYERS=5
+VERIFY_TOLERANCE=
+LLM_BASE_URL=
+VISION_MODEL=qwen3-vl-32b-instruct
+PLANNER_MODEL=qwen4-35b-a3b
+```
+
+
+## `.gitignore`
+
+```text
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+.env
+fixtures/frames/*.jpg
+```
+
+
+## `configs/envelope.json`
+
+```json
+{
+  "version": "env-2026-12-10-proposed",
+  "status": "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off.",
+  "allowlist": ["M221", "M220", "M104", "SET_GCODE_OFFSET"],
+  "flow": {"min": 90, "max": 110},
+  "speed": {"min": 80, "max": 110},
+  "hotend": {"max_delta_c": 15, "max_abs_c": 260},
+  "z_offset": {"per_step_mm": 0.05, "total_mm": 0.2},
+  "max_commands_per_cycle": 2,
+  "max_replans": 1,
+  "fixable_classes": ["under_extrusion", "over_extrusion", "stringing_oozing"],
+  "mechanical_classes": ["warping_detachment", "spaghetti"]
+}
+```
+
+
+## `configs/job.example.json`
+
+```json
+{
+  "object_description": "30 mm calibration cube, grey PLA",
+  "filament": "PLA",
+  "layer_height_mm": 0.2,
+  "total_layers": 250,
+  "hotend_target_c": 205.0,
+  "bed_target_c": 60.0,
+  "part_bounds_mm": null
+}
+```
+
+
+## `gbac/schemas/vision_report.schema.json`
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/vision_report.schema.json",
+  "title": "VisionReport",
+  "description": "The vision model's whole reply. Passed to vLLM as response_format json_schema, so every field is required and no extra field is allowed. There is no layer field: the layer comes from capture metadata.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "assessable",
+    "primary_class",
+    "also_visible",
+    "severity",
+    "confidence",
+    "region",
+    "location",
+    "evidence",
+    "hypotheses",
+    "temporal",
+    "image_limits",
+    "summary"
+  ],
+  "properties": {
+    "assessable": {
+      "type": "boolean",
+      "description": "False when the surface cannot be judged: blurred, blocked, badly lit, not visible."
+    },
+    "primary_class": {
+      "enum": [
+        "under_extrusion",
+        "over_extrusion",
+        "stringing_oozing",
+        "warping_detachment",
+        "spaghetti",
+        "clean"
+      ]
+    },
+    "also_visible": {
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "enum": [
+          "under_extrusion",
+          "over_extrusion",
+          "stringing_oozing",
+          "warping_detachment",
+          "spaghetti",
+          "clean"
+        ]
+      }
+    },
+    "severity": {"enum": ["none", "minor", "moderate", "severe"]},
+    "confidence": {"enum": ["high", "medium", "low"]},
+    "region": {
+      "enum": ["top_left", "top_right", "bottom_left", "bottom_right", "center", "full"]
+    },
+    "location": {"type": "string", "maxLength": 80},
+    "evidence": {"type": "array", "maxItems": 5, "items": {"type": "string"}},
+    "hypotheses": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "temporal": {"enum": ["new", "persistent", "improving", "worsening", "unknown"]},
+    "image_limits": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+    "summary": {"type": "string", "maxLength": 200}
+  }
+}
+```
+
+
+## `gbac/schemas/fix_plan.schema.json`
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/fix_plan.schema.json",
+  "title": "FixPlanReply",
+  "description": "What the planner model returns. plan_id, layer, fix_layer, model and decoding are added by code, so they are not here. commands is capped at two, and an empty list is how a wait or escalate decision carries no command.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "diagnosis",
+    "commands",
+    "rationale",
+    "needs_human",
+    "expected_effect"
+  ],
+  "properties": {
+    "decision": {"enum": ["plan", "wait", "escalate_human"]},
+    "diagnosis": {"type": "string", "maxLength": 200},
+    "commands": {"type": "array", "maxItems": 2, "items": {"type": "string"}},
+    "rationale": {"type": "string", "maxLength": 300},
+    "needs_human": {"type": "boolean"},
+    "expected_effect": {"type": "string", "maxLength": 120}
+  }
+}
+```
+
+
+## `gbac/schemas/validation_verdict.schema.json`
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gbac/validation_verdict.schema.json",
+  "title": "ValidationVerdict",
+  "description": "Node 6's output. Plain code, never a model. allowed is plan level and all or nothing. One commands entry per command, allowed or not, each carrying the rule that decided it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "plan_id",
+    "layer",
+    "allowed",
+    "commands",
+    "failed_rule",
+    "failed_reason",
+    "replan_allowed"
+  ],
+  "properties": {
+    "plan_id": {"type": "string"},
+    "layer": {"type": "integer"},
+    "allowed": {"type": "boolean"},
+    "commands": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "index",
+          "raw",
+          "family",
+          "parsed_value",
+          "allowed",
+          "rule",
+          "reason",
+          "resulting_value"
+        ],
+        "properties": {
+          "index": {"type": "integer"},
+          "raw": {"type": "string"},
+          "family": {"type": ["string", "null"]},
+          "parsed_value": {"type": ["number", "null"]},
+          "allowed": {"type": "boolean"},
+          "rule": {"type": "string"},
+          "reason": {"type": "string"},
+          "resulting_value": {"type": ["number", "null"]}
+        }
+      }
+    },
+    "failed_rule": {"type": ["string", "null"]},
+    "failed_reason": {"type": ["string", "null"]},
+    "replan_allowed": {"type": "boolean"}
+  }
+}
+```
+
+
+## `gbac/__init__.py`
+
+```python
+"""GBAC: closed-loop defect detection and correction for a Klipper FDM printer."""
+
+__version__ = "0.1.0"
+```
+
+
+## `gbac/config.py`
+
+```python
+"""Runtime configuration.
+
+One module reads the environment. Every node takes a config object, so nothing
+downstream of here calls os.environ.
+
+Modes are fixed by the input-output contracts, and mean exactly this:
+
+    mock    No network. Moonraker is the in-process stub transport. Reads and
+            writes are recorded in memory and nothing leaves the process.
+    dryrun  Real Moonraker, real reads, and every write is WITHHELD. Approved
+            commands go to runs/<id>/proposed.jsonl for a person to apply.
+            Nothing reaches gcode.script, print/resume or print/cancel.
+    live    Real Moonraker, writes go out. Point MOONRAKER_URL at the simulator
+            on localhost:7125, or at the printer after the envelope is signed off.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Mapping
+
+MODES = ("mock", "dryrun", "live")
+
+
+class ConfigError(ValueError):
+    """A configuration value is missing or out of range."""
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    """Moonraker REST base. The simulator publishes 7125 on localhost."""
+
+    url: str = "http://127.0.0.1:7125"
+    timeout_s: float = 5.0
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    """One fixed top-down camera in v1.
+
+    front_url is kept so the capture contract keeps its shape, and is null in
+    v1: the current design carries a single top-down view.
+    """
+
+    top_url: str | None = None
+    front_url: str | None = None
+    settle_ms: int = 500
+    width: int = 1920
+    height: int = 1080
+
+
+@dataclass(frozen=True)
+class Job:
+    """Job metadata, set once per print by the operator."""
+
+    object_description: str
+    filament: str
+    layer_height_mm: float
+    total_layers: int
+    hotend_target_c: float
+    bed_target_c: float
+    part_bounds_mm: tuple[float, float, float, float] | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "Job":
+        missing = [
+            key
+            for key in (
+                "object_description",
+                "filament",
+                "layer_height_mm",
+                "total_layers",
+                "hotend_target_c",
+                "bed_target_c",
+            )
+            if key not in raw
+        ]
+        if missing:
+            raise ConfigError(f"job file is missing {missing}")
+        bounds = raw.get("part_bounds_mm")
+        if bounds is not None:
+            if len(bounds) != 4:
+                raise ConfigError("part_bounds_mm must be [x_min, y_min, x_max, y_max]")
+            bounds = tuple(float(v) for v in bounds)
+        return cls(
+            object_description=str(raw["object_description"]),
+            filament=str(raw["filament"]),
+            layer_height_mm=float(raw["layer_height_mm"]),
+            total_layers=int(raw["total_layers"]),
+            hotend_target_c=float(raw["hotend_target_c"]),
+            bed_target_c=float(raw["bed_target_c"]),
+            part_bounds_mm=bounds,
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Job":
+        with open(path, "r", encoding="utf-8") as handle:
+            return cls.from_dict(json.load(handle))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "object_description": self.object_description,
+            "filament": self.filament,
+            "layer_height_mm": self.layer_height_mm,
+            "total_layers": self.total_layers,
+            "hotend_target_c": self.hotend_target_c,
+            "bed_target_c": self.bed_target_c,
+        }
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    mode: str = "mock"
+    endpoint: Endpoint = field(default_factory=Endpoint)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    job: Job = field(
+        default_factory=lambda: Job(
+            object_description="30 mm calibration cube, grey PLA",
+            filament="PLA",
+            layer_height_mm=0.2,
+            total_layers=250,
+            hotend_target_c=205.0,
+            bed_target_c=60.0,
+        )
+    )
+    frames_dir: Path = Path("fixtures/frames")
+    runs_dir: Path = Path("runs")
+    envelope_path: Path = Path("configs/envelope.json")
+    inspect_every_layers: int = 5
+    fix_delay_layers: int = 5
+    verify_tolerance: float | None = None
+    vision_model: str = "qwen3-vl-32b-instruct"
+    planner_model: str = "qwen4-35b-a3b"
+    llm_base_url: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.mode not in MODES:
+            raise ConfigError(f"mode must be one of {MODES}, got {self.mode!r}")
+        if self.inspect_every_layers < 1:
+            raise ConfigError("inspect_every_layers must be at least 1")
+
+    @property
+    def withhold_writes(self) -> bool:
+        """True when the executor may not touch the printer."""
+        return self.mode in ("mock", "dryrun")
+
+    def with_job(self, job: Job) -> "RunConfig":
+        return replace(self, job=job)
+
+    def with_mode(self, mode: str) -> "RunConfig":
+        return replace(self, mode=mode)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    return float(raw) if raw else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    return int(raw) if raw else default
+
+
+def _env_path(name: str, default: str) -> Path:
+    raw = os.environ.get(name, "").strip()
+    return Path(raw) if raw else Path(default)
+
+
+def _env_opt(name: str) -> str | None:
+    raw = os.environ.get(name, "").strip()
+    return raw or None
+
+
+def from_env() -> RunConfig:
+    """Build a config from the environment. See .env.example for every name."""
+    job_path = _env_path("JOB_FILE", "configs/job.example.json")
+    job = Job.load(job_path) if job_path.exists() else RunConfig().job
+    tolerance = _env_opt("VERIFY_TOLERANCE")
+    return RunConfig(
+        mode=os.environ.get("GBAC_MODE", "mock").strip() or "mock",
+        endpoint=Endpoint(
+            url=os.environ.get("MOONRAKER_URL", "http://127.0.0.1:7125").strip(),
+            timeout_s=_env_float("MOONRAKER_TIMEOUT_S", 5.0),
+        ),
+        camera=CameraConfig(
+            top_url=_env_opt("CAMERA_TOP_URL"),
+            front_url=_env_opt("CAMERA_FRONT_URL"),
+            settle_ms=_env_int("CAMERA_SETTLE_MS", 500),
+        ),
+        job=job,
+        frames_dir=_env_path("FRAMES_DIR", "fixtures/frames"),
+        runs_dir=_env_path("RUNS_DIR", "runs"),
+        envelope_path=_env_path("ENVELOPE_FILE", "configs/envelope.json"),
+        inspect_every_layers=_env_int("INSPECT_EVERY_LAYERS", 5),
+        fix_delay_layers=_env_int("FIX_DELAY_LAYERS", 5),
+        verify_tolerance=float(tolerance) if tolerance else None,
+        vision_model=os.environ.get("VISION_MODEL", "qwen3-vl-32b-instruct").strip(),
+        planner_model=os.environ.get("PLANNER_MODEL", "qwen4-35b-a3b").strip(),
+        llm_base_url=_env_opt("LLM_BASE_URL"),
+    )
+```
+
+
+## `gbac/contracts.py`
+
+```python
+"""The three JSON contracts, loaded from package data.
+
+One source of truth. The same file that validates a model's reply is the file
+handed to vLLM as `response_format json_schema`, so the model and the checker
+cannot drift apart.
+"""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+
+SCHEMA_DIR = Path(__file__).with_name("schemas")
+
+VISION_REPORT = "vision_report"
+FIX_PLAN = "fix_plan"
+VALIDATION_VERDICT = "validation_verdict"
+
+
+class ContractError(ValueError):
+    """A payload does not match its schema."""
+
+
+@lru_cache(maxsize=None)
+def load_schema(name: str) -> dict[str, Any]:
+    path = SCHEMA_DIR / f"{name}.schema.json"
+    if not path.exists():
+        raise ContractError(f"no schema named {name!r} in {SCHEMA_DIR}")
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+@lru_cache(maxsize=None)
+def _validator(name: str) -> Draft202012Validator:
+    schema = load_schema(name)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
+def validate(name: str, payload: Any) -> None:
+    """Raise ContractError on the first mismatch, with the field path."""
+    errors = sorted(_validator(name).iter_errors(payload), key=lambda e: list(e.path))
+    if not errors:
+        return
+    first = errors[0]
+    where = "/".join(str(part) for part in first.path) or "<root>"
+    raise ContractError(f"{name}: {where}: {first.message}")
+
+
+def check(name: str, payload: Any) -> str | None:
+    """Same as validate, but returns the error text instead of raising."""
+    try:
+        validate(name, payload)
+    except ContractError as exc:
+        return str(exc)
+    return None
+```
+
+
+## `gbac/envelope.py`
+
+```python
+"""The safety envelope, loaded from configs/envelope.json.
+
+The envelope is data, not code. No module may hardcode a limit: every number the
+validator uses comes from here, so signing off a new envelope is a one-file change
+with an audit trail in git.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+FAMILY_FLOW = "M221"
+FAMILY_SPEED = "M220"
+FAMILY_HOTEND = "M104"
+FAMILY_Z_OFFSET = "SET_GCODE_OFFSET"
+
+
+@dataclass(frozen=True)
+class Envelope:
+    version: str
+    allowlist: frozenset[str]
+    flow_min: int
+    flow_max: int
+    speed_min: int
+    speed_max: int
+    hotend_max_delta_c: float
+    hotend_max_abs_c: float
+    z_per_step_mm: float
+    z_total_mm: float
+    max_commands_per_cycle: int
+    max_replans: int
+    fixable_classes: frozenset[str]
+    mechanical_classes: frozenset[str]
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Envelope":
+        flow = raw["flow"]
+        speed = raw["speed"]
+        hotend = raw["hotend"]
+        z_offset = raw["z_offset"]
+        return cls(
+            version=str(raw["version"]),
+            allowlist=frozenset(str(item).upper() for item in raw["allowlist"]),
+            flow_min=int(flow["min"]),
+            flow_max=int(flow["max"]),
+            speed_min=int(speed["min"]),
+            speed_max=int(speed["max"]),
+            hotend_max_delta_c=float(hotend["max_delta_c"]),
+            hotend_max_abs_c=float(hotend["max_abs_c"]),
+            z_per_step_mm=float(z_offset["per_step_mm"]),
+            z_total_mm=float(z_offset["total_mm"]),
+            max_commands_per_cycle=int(raw["max_commands_per_cycle"]),
+            max_replans=int(raw.get("max_replans", 1)),
+            fixable_classes=frozenset(raw["fixable_classes"]),
+            mechanical_classes=frozenset(raw.get("mechanical_classes", ())),
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Envelope":
+        with open(path, "r", encoding="utf-8") as handle:
+            return cls.from_dict(json.load(handle))
+
+    def allowed_actions(self) -> list[dict[str, Any]]:
+        """The action menu handed to the planner, generated from the envelope.
+
+        Bounds come from the envelope, so the menu cannot offer a step the
+        validator will refuse for being out of range.
+        """
+        return [
+            {
+                "id": "flow",
+                "command_template": f"{FAMILY_FLOW} S{{n}}",
+                "bounds": {"min": self.flow_min, "max": self.flow_max},
+                "unit": "percent",
+                "cumulative": True,
+                "precondition": "absolute flow percentage from print start",
+            },
+            {
+                "id": "speed",
+                "command_template": f"{FAMILY_SPEED} S{{n}}",
+                "bounds": {"min": self.speed_min, "max": self.speed_max},
+                "unit": "percent",
+                "cumulative": True,
+                "precondition": "absolute speed percentage from print start",
+            },
+            {
+                "id": "hotend",
+                "command_template": f"{FAMILY_HOTEND} S{{n}}",
+                "bounds": {
+                    "min": self.hotend_max_abs_c - self.hotend_max_delta_c,
+                    "max": self.hotend_max_abs_c,
+                },
+                "unit": "degC",
+                "cumulative": False,
+                "precondition": (
+                    f"within {self.hotend_max_delta_c:g} C of the job target "
+                    f"and never above {self.hotend_max_abs_c:g} C"
+                ),
+            },
+            {
+                "id": "z_offset",
+                "command_template": f"{FAMILY_Z_OFFSET} Z_ADJUST={{n}}",
+                "bounds": {"min": -self.z_per_step_mm, "max": self.z_per_step_mm},
+                "unit": "mm",
+                "cumulative": True,
+                "precondition": (
+                    f"at most {self.z_per_step_mm:g} mm per step and "
+                    f"{self.z_total_mm:g} mm in total"
+                ),
+            },
+        ]
+```
+
+
+## `gbac/audit.py`
+
+```python
+"""Append-only JSONL audit log.
+
+One record per event, in the shape the design fixes:
+
+    {ts, run_id, layer, stage, event, model, inputs_ref, payload, mode}
+
+Append only. Nothing here rewrites or truncates a line, because the log is the
+only record of what the loop decided and why.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+# Event names fixed by the design. Kept here so a typo is a KeyError, not a new
+# event type nobody queries for.
+EVENTS = frozenset(
+    {
+        "layer_captured",
+        "vision_result",
+        "gate_verdict",
+        "supervisor_decision",
+        "plan_proposed",
+        "command_validated",
+        "command_rejected",
+        "command_sent",
+        "command_withheld",
+        "fix_verified",
+        "fix_rolled_back",
+        "human_flagged",
+        "print_resumed",
+        "print_paused",
+        "print_stopped",
+        "guard_blocked",
+        "run_finished",
+    }
+)
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+class AuditLog:
+    def __init__(self, path: str | Path, run_id: str, mode: str) -> None:
+        self.path = Path(path)
+        self.run_id = run_id
+        self.mode = mode
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(
+        self,
+        *,
+        stage: str,
+        event: str,
+        payload: Any = None,
+        layer: int | None = None,
+        model: str | None = None,
+        inputs_ref: str | None = None,
+    ) -> dict[str, Any]:
+        if event not in EVENTS:
+            raise KeyError(f"unknown audit event {event!r}")
+        record = {
+            "ts": now_iso(),
+            "run_id": self.run_id,
+            "layer": layer,
+            "stage": stage,
+            "event": event,
+            "model": model,
+            "inputs_ref": inputs_ref,
+            "payload": payload,
+            "mode": self.mode,
+        }
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, default=str) + "\n")
+        return record
+
+    def records(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with open(self.path, "r", encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+```
+
+
+## `gbac/moonraker.py`
+
+```python
+"""Moonraker client over the ten-call endpoint subset.
+
+Thin and typed on purpose. The client does no policy: it does not decide what may
+be sent, and it does not interpret a reply. The validator decides, and the state
+readback is the evidence.
+
+Every field below is from Klipper's status reference. Verify them once against
+`GET /printer/objects/query` on the simulator before trusting a new one.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import requests
+
+# The state bundle. One call, all fields the pipeline reads.
+STATE_OBJECTS: tuple[str, ...] = (
+    "print_stats",
+    "pause_resume",
+    "toolhead",
+    "gcode_move",
+    "extruder",
+    "heater_bed",
+    "idle_timeout",
+    "virtual_sdcard",
+    "fan",
+)
+
+QUERY_PATH = "/printer/objects/query?" + "&".join(STATE_OBJECTS)
+
+
+class MoonrakerError(RuntimeError):
+    """Moonraker refused the call, or could not be reached."""
+
+
+class Transport(Protocol):
+    """What the client needs from a transport.
+
+    HttpTransport talks to a real Moonraker. MockTransport in
+    gbac/mock_transport.py is an in-process stand-in for tests only.
+    """
+
+    def get(self, path: str) -> dict[str, Any]:
+        ...
+
+    def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        ...
+
+
+class HttpTransport:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:7125",
+        timeout_s: float = 5.0,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+        self.session = session or requests.Session()
+
+    def _unwrap(self, response: requests.Response) -> dict[str, Any]:
+        if response.status_code >= 400:
+            raise MoonrakerError(
+                f"{response.request.method} {response.request.path_url} "
+                f"returned {response.status_code}: {response.text[:300]}"
+            )
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise MoonrakerError(f"non-JSON reply from {response.url}: {exc}") from exc
+        if isinstance(body, dict) and body.get("error"):
+            error = body["error"]
+            message = error.get("message") if isinstance(error, dict) else error
+            raise MoonrakerError(f"{response.url}: {message}")
+        return body.get("result", body) if isinstance(body, dict) else {}
+
+    def get(self, path: str) -> dict[str, Any]:
+        try:
+            response = self.session.get(f"{self.base_url}{path}", timeout=self.timeout_s)
+        except requests.RequestException as exc:
+            raise MoonrakerError(f"GET {path} failed: {exc}") from exc
+        return self._unwrap(response)
+
+    def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            response = self.session.post(
+                f"{self.base_url}{path}", json=body, timeout=self.timeout_s
+            )
+        except requests.RequestException as exc:
+            raise MoonrakerError(f"POST {path} failed: {exc}") from exc
+        return self._unwrap(response)
+
+
+@dataclass(frozen=True)
+class PrinterState:
+    """The fields the pipeline reads, in the shape the contracts name them."""
+
+    state: str
+    current_layer: int | None
+    total_layer: int | None
+    print_duration: float
+    filament_used: float
+    is_paused: bool
+    position: tuple[float, float, float]
+    print_time: float | None
+    homed_axes: str
+    extrude_factor: float
+    speed_factor: float
+    z_offset_mm: float
+    hotend_temperature: float
+    hotend_target: float
+    bed_temperature: float
+    bed_target: float
+    fan_speed: float | None
+    idle_state: str | None
+    idle_timeout: float | None
+    sd_active: bool
+    sd_progress: float | None
+
+    @classmethod
+    def from_status(cls, status: dict[str, Any]) -> "PrinterState":
+        print_stats = status.get("print_stats", {}) or {}
+        info = print_stats.get("info", {}) or {}
+        toolhead = status.get("toolhead", {}) or {}
+        gcode_move = status.get("gcode_move", {}) or {}
+        extruder = status.get("extruder", {}) or {}
+        bed = status.get("heater_bed", {}) or {}
+        idle = status.get("idle_timeout", {}) or {}
+        sd = status.get("virtual_sdcard", {}) or {}
+        fan = status.get("fan", {}) or {}
+        position = toolhead.get("position") or [0.0, 0.0, 0.0]
+        homing_origin = gcode_move.get("homing_origin") or [0.0, 0.0, 0.0]
+        return cls(
+            state=str(print_stats.get("state", "unknown")),
+            current_layer=info.get("current_layer"),
+            total_layer=info.get("total_layer"),
+            print_duration=float(print_stats.get("print_duration") or 0.0),
+            filament_used=float(print_stats.get("filament_used") or 0.0),
+            is_paused=bool((status.get("pause_resume", {}) or {}).get("is_paused")),
+            position=(float(position[0]), float(position[1]), float(position[2])),
+            print_time=toolhead.get("print_time"),
+            homed_axes=str(toolhead.get("homed_axes", "")),
+            extrude_factor=float(gcode_move.get("extrude_factor", 1.0)),
+            speed_factor=float(gcode_move.get("speed_factor", 1.0)),
+            z_offset_mm=float(homing_origin[2]) if len(homing_origin) > 2 else 0.0,
+            hotend_temperature=float(extruder.get("temperature") or 0.0),
+            hotend_target=float(extruder.get("target") or 0.0),
+            bed_temperature=float(bed.get("temperature") or 0.0),
+            bed_target=float(bed.get("target") or 0.0),
+            fan_speed=fan.get("speed"),
+            idle_state=idle.get("state"),
+            idle_timeout=idle.get("idle_timeout"),
+            sd_active=bool(sd.get("is_active")),
+            sd_progress=sd.get("progress"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "current_layer": self.current_layer,
+            "total_layer": self.total_layer,
+            "print_duration": self.print_duration,
+            "is_paused": self.is_paused,
+            "position": list(self.position),
+            "print_time": self.print_time,
+            "homed_axes": self.homed_axes,
+            "extrude_factor": self.extrude_factor,
+            "speed_factor": self.speed_factor,
+            "z_offset_mm": self.z_offset_mm,
+            "hotend_temperature": self.hotend_temperature,
+            "hotend_target": self.hotend_target,
+            "bed_temperature": self.bed_temperature,
+            "bed_target": self.bed_target,
+            "fan_speed": self.fan_speed,
+            "idle_state": self.idle_state,
+            "idle_timeout": self.idle_timeout,
+            "sd_active": self.sd_active,
+            "sd_progress": self.sd_progress,
+        }
+
+    def flow_cumulative_pct(self) -> int:
+        return int(round(self.extrude_factor * 100))
+
+
+class MoonrakerClient:
+    """The ten calls, nothing else. The executor may use only the marked ones."""
+
+    def __init__(self, transport: Transport) -> None:
+        self.transport = transport
+
+    # 1
+    def info(self) -> dict[str, Any]:
+        return self.transport.get("/printer/info")
+
+    def assert_ready(self) -> dict[str, Any]:
+        """Refuse to start unless klippy is ready. Abort on shutdown."""
+        info = self.info()
+        state = str(info.get("state", "unknown"))
+        if state != "ready":
+            raise MoonrakerError(f"klippy is {state!r}, not ready; refusing to start")
+        return info
+
+    # 2
+    def objects_list(self) -> dict[str, Any]:
+        return self.transport.get("/printer/objects/list")
+
+    def assert_objects(self, required: tuple[str, ...] = STATE_OBJECTS) -> None:
+        """Catch a printer.cfg without [pause_resume] before a print starts."""
+        listed = set(self.objects_list().get("objects", []))
+        missing = [name for name in required if name not in listed]
+        if missing:
+            raise MoonrakerError(f"printer objects missing: {missing}")
+
+    # 3
+    def query_status(self) -> dict[str, Any]:
+        return self.transport.get(QUERY_PATH).get("status", {})
+
+    def state(self) -> PrinterState:
+        return PrinterState.from_status(self.query_status())
+
+    # 4
+    def gcode_script(self, script: str) -> str:
+        result = self.transport.post("/printer/gcode/script", {"script": script})
+        return str(result) if not isinstance(result, dict) else "ok"
+
+    # 5
+    def pause(self) -> str:
+        return str(self.transport.post("/printer/print/pause"))
+
+    # 6
+    def resume(self) -> str:
+        return str(self.transport.post("/printer/print/resume"))
+
+    # 7
+    def cancel(self) -> str:
+        return str(self.transport.post("/printer/print/cancel"))
+
+    # 8
+    def emergency_stop(self) -> str:
+        return str(self.transport.post("/printer/emergency_stop"))
+
+    # 9, harness only
+    def start_print(self, filename: str) -> str:
+        return str(self.transport.post(f"/printer/print/start?filename={filename}"))
+```
+
+
+## `gbac/mock_transport.py`
+
+```python
+"""In-process stand-in for the Moonraker transport. Tests and demos only.
+
+THIS IS NOT A MOONRAKER MOCK, and no number may come from it.
+
+The simulator spec is blunt about why a hand-written fake API is the wrong way to
+test this project: a fake we write encodes our own beliefs about Klipper, and then
+our tests agree with our beliefs. So this class answers only the calls in the
+endpoint subset, keeps only the state the pipeline reads, and applies only the
+four allowlisted command families. It exists so the loop can be unit tested and
+demoed with no Docker.
+
+Accuracy, timing and API behaviour are measured against the real Moonraker in the
+virtual-klipper container. Never against this.
+
+The one thing it is faithful about is the readback, because the readback is what
+the design relies on: M221 S105 reads back as extrude_factor 1.05.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from .moonraker import STATE_OBJECTS
+
+_PARAM = re.compile(r"^([A-Za-z])={0,1}([-+]?[0-9]*\.?[0-9]+)$")
+
+
+def _default_status() -> dict[str, Any]:
+    return {
+        "print_stats": {
+            "state": "printing",
+            "print_duration": 4218.6,
+            "filament_used": 1204.5,
+            "info": {"current_layer": None, "total_layer": None},
+        },
+        "pause_resume": {"is_paused": False},
+        "toolhead": {
+            "position": [112.5, 98.2, 21.6],
+            "print_time": 4218.6,
+            "homed_axes": "xyz",
+        },
+        "gcode_move": {
+            "extrude_factor": 1.0,
+            "speed_factor": 1.0,
+            "homing_origin": [0.0, 0.0, 0.0],
+            "speed": 3000.0,
+            "gcode_position": [112.5, 98.2, 21.6, 0.0],
+        },
+        "extruder": {"temperature": 205.4, "target": 205.0},
+        "heater_bed": {"temperature": 60.1, "target": 60.0},
+        "idle_timeout": {"state": "Printing", "idle_timeout": 1800.0},
+        "virtual_sdcard": {"is_active": True, "progress": 0.348, "file_position": 918273},
+        "fan": {"speed": 1.0},
+    }
+
+
+class MockTransport:
+    def __init__(self, status: dict[str, Any] | None = None) -> None:
+        self.status = status or _default_status()
+        self.calls: list[tuple[str, str, Any]] = []
+        self.scripts: list[str] = []
+
+    # -- transport protocol -------------------------------------------------
+
+    def get(self, path: str) -> dict[str, Any]:
+        self.calls.append(("GET", path, None))
+        if path.startswith("/printer/info"):
+            return {"state": "ready", "klippy_state": "ready"}
+        if path.startswith("/printer/objects/list"):
+            return {"objects": list(STATE_OBJECTS)}
+        if path.startswith("/printer/objects/query"):
+            wanted = self._wanted_objects(path)
+            status = {name: self.status[name] for name in wanted if name in self.status}
+            return {"status": status, "eventtime": 1765339204.318}
+        raise AssertionError(f"MockTransport has no route for GET {path}")
+
+    def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.calls.append(("POST", path, body))
+        if path.startswith("/printer/gcode/script"):
+            script = str((body or {}).get("script", ""))
+            self.scripts.append(script)
+            for line in script.splitlines():
+                self._apply(line)
+            return {"result": "ok"}
+        if path.startswith("/printer/print/pause"):
+            self.status["pause_resume"]["is_paused"] = True
+            self.status["print_stats"]["state"] = "paused"
+            return {"result": "ok"}
+        if path.startswith("/printer/print/resume"):
+            self.status["pause_resume"]["is_paused"] = False
+            self.status["print_stats"]["state"] = "printing"
+            return {"result": "ok"}
+        if path.startswith("/printer/print/cancel"):
+            self.status["print_stats"]["state"] = "cancelled"
+            return {"result": "ok"}
+        if path.startswith("/printer/emergency_stop"):
+            self.status["print_stats"]["state"] = "error"
+            return {"result": "ok"}
+        if path.startswith("/printer/print/start"):
+            self.status["print_stats"]["state"] = "printing"
+            return {"result": "ok"}
+        raise AssertionError(f"MockTransport has no route for POST {path}")
+
+    # -- helpers ------------------------------------------------------------
+
+    @staticmethod
+    def _wanted_objects(path: str) -> list[str]:
+        query = path.split("?", 1)[1] if "?" in path else ""
+        return [part.split("[", 1)[0] for part in query.split("&") if part]
+
+    def _apply(self, line: str) -> None:
+        """Apply the four allowlisted families, and only those."""
+        tokens = line.split()
+        if not tokens:
+            return
+        family = tokens[0].upper()
+        params: dict[str, float] = {}
+        for token in tokens[1:]:
+            match = _PARAM.match(token)
+            if match:
+                params[match.group(1).upper()] = float(match.group(2))
+        gcode_move = self.status["gcode_move"]
+        if family == "M221" and "S" in params:
+            gcode_move["extrude_factor"] = round(params["S"] / 100.0, 4)
+        elif family == "M220" and "S" in params:
+            gcode_move["speed_factor"] = round(params["S"] / 100.0, 4)
+        elif family == "M104" and "S" in params:
+            self.status["extruder"]["target"] = params["S"]
+        elif family == "SET_GCODE_OFFSET":
+            if "Z" in params:
+                gcode_move["homing_origin"][2] = params["Z"]
+            elif "Z_ADJUST" in params:
+                gcode_move["homing_origin"][2] = round(
+                    gcode_move["homing_origin"][2] + params["Z_ADJUST"], 4
+                )
+
+    def scripts_sent(self) -> list[str]:
+        return list(self.scripts)
+```
+
+
+## `gbac/llm.py`
+
+```python
+"""OpenAI-compatible client for the two local models.
+
+The college server runs vLLM behind an OpenAI-compatible API, with
+`response_format json_schema` so the reply is grammar-constrained. This module is
+the only place that talks to it.
+
+UNVERIFIED: this has not been run against the server in this repo. The request
+shape is the documented one; the first person to point it at a live endpoint owns
+proving it.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any, Sequence
+
+import requests
+
+
+class LLMError(RuntimeError):
+    """The endpoint refused the call or returned something unusable."""
+
+
+class LLMClient:
+    def __init__(self, base_url: str, timeout_s: float = 120.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.timeout_s = timeout_s
+
+    def chat_json(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        user_text: str,
+        schema: dict[str, Any],
+        schema_name: str,
+        images: Sequence[bytes] = (),
+        temperature: float = 0.1,
+    ) -> dict[str, Any]:
+        if images:
+            content: Any = [{"type": "text", "text": user_text}]
+            for blob in images:
+                encoded = base64.b64encode(blob).decode("ascii")
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                    }
+                )
+        else:
+            content = user_text
+
+        body = {
+            "model": model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": content},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": schema_name, "schema": schema, "strict": True},
+            },
+        }
+        try:
+            response = requests.post(
+                f"{self.base_url}/chat/completions", json=body, timeout=self.timeout_s
+            )
+        except requests.RequestException as exc:
+            raise LLMError(f"POST /chat/completions failed: {exc}") from exc
+        if response.status_code >= 400:
+            raise LLMError(f"{response.status_code}: {response.text[:300]}")
+        try:
+            reply = response.json()["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError) as exc:
+            raise LLMError(f"unreadable reply: {exc}") from exc
+        try:
+            return json.loads(reply)
+        except ValueError as exc:
+            raise LLMError(f"reply was not JSON: {reply[:200]!r}") from exc
+```
+
+
+## `gbac/vision.py`
+
+```python
+"""Node 2, vision analysis.
+
+Two implementations behind one method:
+
+  CannedVision  returns JSON from fixtures/canned_vision.json, keyed by layer.
+                This is how the loop runs with no GPU and no model.
+  HttpVision    calls the local vLLM endpoint with the schema attached, so the
+                reply is grammar-constrained to the schema.
+
+The model never sees the layer number and never returns one. The layer is attached
+by code from capture metadata, which is why VisionResult has a layer field and
+VisionReport does not.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import contracts
+from .llm import LLMClient
+
+VISION_SYSTEM_PROMPT = """You are inspecting the top surface of a 3D printed part.
+Evidence first, then class, then severity, then confidence.
+If the surface cannot be judged (blurred, blocked, badly lit, not visible), answer
+assessable false. That is a valid answer.
+You never guess a layer number and you never claim a correction worked.
+Return only the JSON object."""
+
+
+@dataclass(frozen=True)
+class VisionResult:
+    layer: int
+    report: dict[str, Any]
+    parse_ok: bool
+    parse_error: str | None
+    model: str
+    prompt_hash: str
+    latency_ms: int
+    images_ref: str
+
+    @property
+    def assessable(self) -> bool:
+        return bool(self.parse_ok and self.report.get("assessable"))
+
+    @property
+    def primary_class(self) -> str | None:
+        return self.report.get("primary_class") if self.parse_ok else None
+
+    @property
+    def severity(self) -> str | None:
+        return self.report.get("severity") if self.parse_ok else None
+
+    @property
+    def confidence(self) -> str | None:
+        return self.report.get("confidence") if self.parse_ok else None
+
+    @property
+    def region(self) -> str | None:
+        return self.report.get("region") if self.parse_ok else None
+
+    @property
+    def summary(self) -> str:
+        return str(self.report.get("summary", "")) if self.parse_ok else ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer": self.layer,
+            "report": self.report,
+            "parse_ok": self.parse_ok,
+            "parse_error": self.parse_error,
+            "model": self.model,
+            "prompt_hash": self.prompt_hash,
+            "latency_ms": self.latency_ms,
+            "images_ref": self.images_ref,
+        }
+
+
+class CannedVision:
+    """Fixture-driven stand-in. Deterministic, no model, no pixels."""
+
+    model = "canned"
+
+    def __init__(self, fixture: str | Path) -> None:
+        with open(fixture, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.default: dict[str, Any] = data["default"]
+        self.by_layer: dict[str, dict[str, Any]] = {
+            str(k): v for k, v in data.get("by_layer", {}).items()
+        }
+
+    def report_for(self, layer: int) -> dict[str, Any]:
+        return self.by_layer.get(str(layer), self.default)
+
+    def analyse(self, bundle: Any, job: Any = None) -> VisionResult:
+        started = time.perf_counter()
+        report = self.report_for(bundle.layer)
+        error = contracts.check(contracts.VISION_REPORT, report)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return VisionResult(
+            layer=bundle.layer,
+            report=report,
+            parse_ok=error is None,
+            parse_error=error,
+            model=self.model,
+            prompt_hash="sha256:canned",
+            latency_ms=latency_ms,
+            images_ref=f"state.captures[{bundle.layer}]",
+        )
+
+
+class HttpVision:
+    """The real node. UNVERIFIED against a live endpoint."""
+
+    def __init__(self, client: LLMClient, model: str) -> None:
+        self.client = client
+        self.model = model
+
+    def analyse(self, bundle: Any, job: Any) -> VisionResult:
+        started = time.perf_counter()
+        images = [blob for blob in (bundle.top_bytes, bundle.front_bytes) if blob]
+        user_text = json.dumps(
+            {
+                "job": job.to_dict() if hasattr(job, "to_dict") else job,
+                "note": "the layer is attached by code, do not report one",
+            }
+        )
+        parse_error: str | None = None
+        try:
+            report = self.client.chat_json(
+                model=self.model,
+                system_prompt=VISION_SYSTEM_PROMPT,
+                user_text=user_text,
+                schema=contracts.load_schema(contracts.VISION_REPORT),
+                schema_name="VisionReport",
+                images=images,
+            )
+            parse_error = contracts.check(contracts.VISION_REPORT, report)
+        except Exception as exc:  # noqa: BLE001 - a failed call is a failed parse
+            report = {}
+            parse_error = f"{type(exc).__name__}: {exc}"
+        return VisionResult(
+            layer=bundle.layer,
+            report=report,
+            parse_ok=parse_error is None,
+            parse_error=parse_error,
+            model=self.model,
+            prompt_hash="sha256:vision-v1",
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            images_ref=f"state.captures[{bundle.layer}]",
+        )
+```
+
+
+## `gbac/planner.py`
+
+```python
+"""Node 5, solution planner.
+
+The planner has no printer access and no tools. It reads a PlannerContext and
+returns at most two commands, or a wait, or an escalation. Everything it returns
+goes through the validator before anything is sent.
+
+`commands` is the field name. The draft prompt's `action` is dead: one name, one
+meaning.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import contracts
+from .llm import LLMClient
+
+PLANNER_SYSTEM_PROMPT = """You choose a small correction for a 3D printer, or you escalate.
+Rules:
+- At most two commands, and only from allowed_actions.
+- Prefer the smallest step that plausibly moves the defect toward target.
+- Mechanical defects (warping, layer shift, spaghetti) get no G-code: escalate.
+- If the evidence is weak, decide wait or escalate_human.
+- You never claim a correction worked. You do not know yet.
+Return only the JSON object."""
+
+
+@dataclass(frozen=True)
+class FixPlan:
+    plan_id: str
+    layer: int
+    decision: str
+    diagnosis: str
+    commands: tuple[str, ...]
+    rationale: str
+    needs_human: bool
+    expected_effect: str
+    fix_layer: int
+    model: str
+    decoding: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_reply(
+        cls,
+        reply: dict[str, Any],
+        *,
+        plan_id: str,
+        layer: int,
+        model: str,
+        total_layers: int,
+        fix_delay_layers: int,
+        decoding: dict[str, Any] | None = None,
+    ) -> "FixPlan":
+        """Wrap the model's reply. fix_layer is computed here, not by the model."""
+        return cls(
+            plan_id=plan_id,
+            layer=layer,
+            decision=str(reply["decision"]),
+            diagnosis=str(reply["diagnosis"]),
+            commands=tuple(str(item) for item in reply.get("commands", ())),
+            rationale=str(reply["rationale"]),
+            needs_human=bool(reply["needs_human"]),
+            expected_effect=str(reply["expected_effect"]),
+            fix_layer=min(layer + fix_delay_layers, max(total_layers, layer)),
+            model=model,
+            decoding=decoding or {"temperature": 0.1, "thinking": "medium"},
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "layer": self.layer,
+            "decision": self.decision,
+            "diagnosis": self.diagnosis,
+            "commands": list(self.commands),
+            "rationale": self.rationale,
+            "needs_human": self.needs_human,
+            "expected_effect": self.expected_effect,
+            "fix_layer": self.fix_layer,
+            "model": self.model,
+            "decoding": self.decoding,
+        }
+
+
+class CannedPlanner:
+    """Fixture-driven stand-in. `default` is used unless the layer has an entry."""
+
+    def __init__(self, fixture: str | Path) -> None:
+        with open(fixture, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        self.default: dict[str, Any] = data["default"]
+        self.by_layer: dict[str, dict[str, Any]] = {
+            str(k): v for k, v in data.get("by_layer", {}).items()
+        }
+        self.replan: dict[str, Any] = data.get("replan", self.default)
+
+    def plan(self, context: dict[str, Any], attempt: int = 1) -> FixPlan:
+        layer = int(context["layer"])
+        reply = self.replan if attempt > 1 else self.by_layer.get(str(layer), self.default)
+        error = contracts.check(contracts.FIX_PLAN, reply)
+        if error is not None:
+            raise contracts.ContractError(error)
+        return FixPlan.from_reply(
+            reply,
+            plan_id=f"plan_{layer:04d}_{attempt}",
+            layer=layer,
+            model="canned",
+            total_layers=int(context["job"]["total_layers"]),
+            fix_delay_layers=int(context["constraints"]["fix_layer"]) - layer,
+        )
+
+
+class HttpPlanner:
+    """The real node. UNVERIFIED against a live endpoint."""
+
+    def __init__(self, client: LLMClient, model: str) -> None:
+        self.client = client
+        self.model = model
+
+    def plan(self, context: dict[str, Any], attempt: int = 1) -> FixPlan:
+        reply = self.client.chat_json(
+            model=self.model,
+            system_prompt=PLANNER_SYSTEM_PROMPT,
+            user_text=json.dumps(context),
+            schema=contracts.load_schema(contracts.FIX_PLAN),
+            schema_name="FixPlanReply",
+        )
+        error = contracts.check(contracts.FIX_PLAN, reply)
+        if error is not None:
+            raise contracts.ContractError(error)
+        layer = int(context["layer"])
+        return FixPlan.from_reply(
+            reply,
+            plan_id=f"plan_{layer:04d}_{attempt}",
+            layer=layer,
+            model=self.model,
+            total_layers=int(context["job"]["total_layers"]),
+            fix_delay_layers=int(context["constraints"]["fix_layer"]) - layer,
+        )
+```
+
+
+## `gbac/gate.py`
+
+```python
+"""Node 3, the vision gate. Three boolean tests and a parse check. No model.
+
+This is the node that decides whether a reply is even allowed to reach the
+planner. It is deliberately dull code.
+
+The order of the checks is not arbitrary: `assessable` is checked before
+`primary_class`, so a reply that could not see the part is never read as clean.
+
+Two reason codes are added to the contract's enum, and both are documented
+because the contract's list had no case for them:
+
+  pending_rollback_escalate  the layer looks clean but a rollback is still
+                             pending. Routing that as `clean_resume` would
+                             auto-resume a print whose last fix failed.
+  low_confidence_retake      the design rule is "low confidence retakes once,
+                             then flags a human". The contract's enum only had
+                             the escalate half of that pair.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .envelope import Envelope
+from .vision import VisionResult
+
+ROUTE_RESUME = "resume"
+ROUTE_PLAN = "plan"
+ROUTE_RETAKE = "retake"
+ROUTE_ESCALATE = "escalate"
+
+REASONS = frozenset(
+    {
+        "clean_resume",
+        "defect_fixable",
+        "unassessable_retake",
+        "unassessable_escalate",
+        "low_confidence_escalate",
+        "not_fixable_escalate",
+        "parse_failed",
+        "pending_rollback_escalate",
+        "low_confidence_retake",
+    }
+)
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    layer: int
+    route: str
+    defect_class: str | None
+    severity: str
+    confidence: str
+    region: str
+    fixable: bool
+    tests: dict[str, bool]
+    reason: str
+    vision_ref: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer": self.layer,
+            "route": self.route,
+            "defect_class": self.defect_class,
+            "severity": self.severity,
+            "confidence": self.confidence,
+            "region": self.region,
+            "fixable": self.fixable,
+            "tests": dict(self.tests),
+            "reason": self.reason,
+            "vision_ref": self.vision_ref,
+        }
+
+
+def evaluate(
+    vision: VisionResult,
+    *,
+    envelope: Envelope,
+    retake_count: int = 0,
+    pending_rollback: bool = False,
+    vision_ref: str | None = None,
+) -> GateVerdict:
+    """Route one vision result. Pure: no I/O, no clock, no model.
+
+    `active_fix` is not a gate input in this build. One active fix per defect
+    class is enforced by the supervisor, which holds the counter.
+    """
+    ref = vision_ref or f"state.vision[{vision.layer}]"
+    parse_ok = vision.parse_ok
+    assessable = bool(parse_ok and vision.report.get("assessable"))
+    primary = vision.primary_class
+    confidence = vision.confidence or "low"
+    severity = vision.severity or "none"
+    region = vision.region or "full"
+    in_fixable_set = primary in envelope.fixable_classes
+    tests = {
+        "parse_ok": parse_ok,
+        "assessable": assessable,
+        "confidence_ok": confidence != "low",
+        "in_fixable_set": in_fixable_set,
+    }
+
+    def verdict(route: str, reason: str, defect_class: str | None, fixable: bool):
+        if reason not in REASONS:
+            raise KeyError(f"unknown gate reason {reason!r}")
+        return GateVerdict(
+            layer=vision.layer,
+            route=route,
+            defect_class=defect_class,
+            severity=severity,
+            confidence=confidence,
+            region=region,
+            fixable=fixable,
+            tests=dict(tests),
+            reason=reason,
+            vision_ref=ref,
+        )
+
+    if not parse_ok:
+        if retake_count == 0:
+            return verdict(ROUTE_RETAKE, "parse_failed", None, False)
+        return verdict(ROUTE_ESCALATE, "parse_failed", None, False)
+
+    if not assessable:
+        if retake_count == 0:
+            return verdict(ROUTE_RETAKE, "unassessable_retake", None, False)
+        return verdict(ROUTE_ESCALATE, "unassessable_escalate", None, False)
+
+    if confidence == "low":
+        if retake_count == 0:
+            return verdict(ROUTE_RETAKE, "low_confidence_retake", primary, False)
+        return verdict(ROUTE_ESCALATE, "low_confidence_escalate", primary, False)
+
+    if pending_rollback:
+        return verdict(ROUTE_ESCALATE, "pending_rollback_escalate", primary, False)
+
+    if primary == "clean":
+        return verdict(ROUTE_RESUME, "clean_resume", None, False)
+
+    if in_fixable_set:
+        return verdict(ROUTE_PLAN, "defect_fixable", primary, True)
+
+    return verdict(ROUTE_ESCALATE, "not_fixable_escalate", primary, False)
+```
+
+
+## `gbac/info.py`
+
+```python
+"""Node 4, the info agent. Read-only: it assembles the planner's context.
+
+It has no write tools and no prompt. Everything it returns is either read from
+Moonraker now, read from the job file, or computed in code from the envelope.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Sequence
+
+from .config import Job
+from .envelope import Envelope
+from .gate import GateVerdict
+from .moonraker import PrinterState
+
+# v1 heuristic, not a measured fact: which way flow should move for a class.
+# Confirm with the technician before it decides a real correction.
+_FLOW_DIRECTION = {
+    "under_extrusion": 1,
+    "over_extrusion": -1,
+    "stringing_oozing": -1,
+}
+
+_FLOW_STEPS = (5, 10)
+
+
+def candidate_steps(
+    gate: GateVerdict, state: PrinterState, envelope: Envelope
+) -> list[dict[str, Any]]:
+    """Small in-envelope flow steps, smallest first. Advisory only."""
+    direction = _FLOW_DIRECTION.get(gate.defect_class or "")
+    if direction is None:
+        return []
+    current = state.flow_cumulative_pct()
+    steps: list[dict[str, Any]] = []
+    for delta in _FLOW_STEPS:
+        target = current + direction * delta
+        if envelope.flow_min <= target <= envelope.flow_max:
+            steps.append(
+                {
+                    "action_id": "flow",
+                    "command": f"M221 S{target}",
+                    "resulting_value": target,
+                    "distance_from_target": abs(delta),
+                    "rank": len(steps) + 1,
+                }
+            )
+    return steps
+
+
+def build_context(
+    *,
+    run_id: str,
+    layer: int,
+    gate: GateVerdict,
+    state: PrinterState,
+    job: Job,
+    envelope: Envelope,
+    recent_attempts: Sequence[dict[str, Any]] = (),
+    fix_delay_layers: int = 5,
+    must_not_repeat: Sequence[str] = (),
+) -> dict[str, Any]:
+    """The planner's only input. Field names follow the contracts."""
+    fix_layer = min(layer + fix_delay_layers, max(job.total_layers, layer))
+    defect = {
+        "primary_class": gate.defect_class,
+        "severity": gate.severity,
+        "confidence": gate.confidence,
+        "region": gate.region,
+        "location": "",
+        "evidence": [],
+        "temporal": "unknown",
+        "vision_ref": gate.vision_ref,
+    }
+    return {
+        "run_id": run_id,
+        "layer": layer,
+        "defect": defect,
+        "state": {
+            "extrude_factor": state.extrude_factor,
+            "speed_factor": state.speed_factor,
+            "hotend_target_c": state.hotend_target,
+            "hotend_actual_c": state.hotend_temperature,
+            "z_offset_mm": state.z_offset_mm,
+            "flow_cumulative_pct": state.flow_cumulative_pct(),
+        },
+        "job": job.to_dict(),
+        "allowed_actions": envelope.allowed_actions(),
+        "candidate_steps": candidate_steps(gate, state, envelope),
+        "recent_attempts": list(recent_attempts),
+        "constraints": {
+            "max_commands_per_cycle": envelope.max_commands_per_cycle,
+            "one_active_fix_per_class": True,
+            "fix_layer": fix_layer,
+            "must_not_repeat": list(must_not_repeat),
+        },
+        "envelope_version": envelope.version,
+    }
+```
+
+
+## `gbac/validator.py`
+
+```python
+"""Node 6, the command validator. Plain code. No model, no I/O, no clock.
+
+Two properties this module must never lose:
+
+  1. It refuses. It never clamps, rewrites, reorders or drops a command. A plan
+     outside the envelope comes back refused, with the rule that refused it and a
+     reason a person can read.
+  2. All or nothing. A plan with one bad command is refused as a whole, so the
+     executor never sends the good half of a bad plan.
+
+The rules are the safety envelope in configs/envelope.json. No limit is hardcoded
+here.
+
+A note on M221 and M220: both set an absolute percentage, not a delta. So the
+"cumulative from print start" rule is exactly the S value, and the range check on
+S is the cumulative check. M104 sets the hotend target. SET_GCODE_OFFSET Z= sets
+the offset absolutely, while Z_ADJUST= moves it by a delta; both forms are
+checked against the per-step limit and the total-from-print-start limit.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Sequence
+
+from .envelope import (
+    FAMILY_FLOW,
+    FAMILY_HOTEND,
+    FAMILY_SPEED,
+    FAMILY_Z_OFFSET,
+    Envelope,
+)
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .planner import FixPlan
+
+EPS = 1e-9
+
+_NUMBER = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+_PARAM_RE = re.compile(rf"^([A-Za-z][A-Za-z_]*)={{0,1}}({_NUMBER})$")
+_FAMILY_TOKEN_RE = re.compile(r"^[MGT][0-9]{1,3}$")
+_NUM_RE = re.compile(rf"^{_NUMBER}$")
+
+# Rule names. A test asserts every one of these can fire, so a rule that silently
+# stops existing shows up as a red test rather than a hole in the envelope.
+RULES = frozenset(
+    {
+        "parse",
+        "allowlist",
+        "missing_parameter",
+        "unsupported_parameter",
+        "flow_range",
+        "speed_range",
+        "hotend_delta",
+        "hotend_ceiling",
+        "z_offset_syntax",
+        "z_offset_move",
+        "z_offset_step",
+        "z_offset_total",
+        "empty_command_set",
+        "max_commands_per_cycle",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ValidatorState:
+    """The live values the envelope is measured against."""
+
+    hotend_target_c: float
+    z_offset_total_mm: float
+    extrude_factor: float = 1.0
+    speed_factor: float = 1.0
+
+    @property
+    def flow_pct(self) -> int:
+        return int(round(self.extrude_factor * 100))
+
+    @property
+    def speed_pct(self) -> int:
+        return int(round(self.speed_factor * 100))
+
+
+@dataclass(frozen=True)
+class CommandCheck:
+    index: int
+    raw: str
+    family: str | None
+    parsed_value: float | None
+    allowed: bool
+    rule: str
+    reason: str
+    resulting_value: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "raw": self.raw,
+            "family": self.family,
+            "parsed_value": self.parsed_value,
+            "allowed": self.allowed,
+            "rule": self.rule,
+            "reason": self.reason,
+            "resulting_value": self.resulting_value,
+        }
+
+
+@dataclass(frozen=True)
+class ValidationVerdict:
+    plan_id: str
+    layer: int
+    allowed: bool
+    commands: tuple[CommandCheck, ...]
+    failed_rule: str | None
+    failed_reason: str | None
+    replan_allowed: bool
+
+    @property
+    def approved_commands(self) -> tuple[str, ...]:
+        """Only meaningful when allowed is true. The executor sends this."""
+        if not self.allowed:
+            return ()
+        return tuple(check.raw for check in self.commands if check.allowed)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "layer": self.layer,
+            "allowed": self.allowed,
+            "commands": [check.to_dict() for check in self.commands],
+            "failed_rule": self.failed_rule,
+            "failed_reason": self.failed_reason,
+            "replan_allowed": self.replan_allowed,
+        }
+
+
+def parse_command(raw: Any) -> tuple[str, dict[str, float], str | None]:
+    """Return (family, params, error). Family is upper case, params keyed by letter."""
+    if not isinstance(raw, str):
+        return "", {}, f"command is {type(raw).__name__}, not a string"
+    text = raw.strip()
+    if not text:
+        return "", {}, "command is empty"
+    tokens = text.split()
+    family = tokens[0].upper()
+    params: dict[str, float] = {}
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        # One command per entry. A second family token means the planner packed
+        # two commands into one string, which the executor must never send.
+        if _FAMILY_TOKEN_RE.match(token.upper()):
+            return family, params, f"more than one command in {text!r}"
+        match = _PARAM_RE.match(token)
+        if match:
+            params[match.group(1).upper()] = float(match.group(2))
+            index += 1
+            continue
+        # Klipper accepts "M221 S 105" as well as "M221 S105".
+        if (
+            len(token) == 1
+            and token.isalpha()
+            and index + 1 < len(tokens)
+            and _NUM_RE.match(tokens[index + 1])
+        ):
+            params[token.upper()] = float(tokens[index + 1])
+            index += 2
+            continue
+        return family, params, f"cannot read parameter {token!r}"
+    return family, params, None
+
+
+def _fail(
+    index: int,
+    raw: str,
+    family: str | None,
+    rule: str,
+    reason: str,
+    parsed: float | None = None,
+    resulting: float | None = None,
+) -> CommandCheck:
+    return CommandCheck(index, raw, family, parsed, False, rule, reason, resulting)
+
+
+def _ok(
+    index: int,
+    raw: str,
+    family: str,
+    rule: str,
+    reason: str,
+    parsed: float | None,
+    resulting: float | None,
+) -> CommandCheck:
+    return CommandCheck(index, raw, family, parsed, True, rule, reason, resulting)
+
+
+def check_command(
+    index: int, raw: Any, state: ValidatorState, envelope: Envelope
+) -> CommandCheck:
+    family, params, error = parse_command(raw)
+    raw_text = raw if isinstance(raw, str) else repr(raw)
+
+    # The allowlist is checked before anything else about the command matters.
+    # An unknown family is refused for being unknown, whatever it carries.
+    if family and family not in envelope.allowlist:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "allowlist",
+            f"{family} is not on the allowlist "
+            f"({', '.join(sorted(envelope.allowlist))}); nothing else may be sent",
+        )
+
+    if error is not None:
+        return _fail(index, raw_text, family or None, "parse", error)
+
+    extra = set(params) - _allowed_params(family)
+    if extra:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "unsupported_parameter",
+            f"{family} does not take {', '.join(sorted(extra))}",
+        )
+
+    if family in (FAMILY_FLOW, FAMILY_SPEED, FAMILY_HOTEND) and "S" not in params:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "missing_parameter",
+            f"{family} needs an S value",
+        )
+
+    if family == FAMILY_FLOW:
+        value = params["S"]
+        if not (
+            envelope.flow_min - EPS <= value <= envelope.flow_max + EPS
+        ):
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "flow_range",
+                f"flow {value:g}% is outside {envelope.flow_min} to "
+                f"{envelope.flow_max}% cumulative",
+                value,
+                value,
+            )
+        return _ok(
+            index,
+            raw_text,
+            family,
+            "flow_range",
+            f"flow {value:g}% is inside {envelope.flow_min} to "
+            f"{envelope.flow_max}% cumulative",
+            value,
+            value,
+        )
+
+    if family == FAMILY_SPEED:
+        value = params["S"]
+        if not (
+            envelope.speed_min - EPS <= value <= envelope.speed_max + EPS
+        ):
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "speed_range",
+                f"speed {value:g}% is outside {envelope.speed_min} to "
+                f"{envelope.speed_max}% cumulative",
+                value,
+                value,
+            )
+        return _ok(
+            index,
+            raw_text,
+            family,
+            "speed_range",
+            f"speed {value:g}% is inside {envelope.speed_min} to "
+            f"{envelope.speed_max}% cumulative",
+            value,
+            value,
+        )
+
+    if family == FAMILY_HOTEND:
+        value = params["S"]
+        delta = abs(value - state.hotend_target_c)
+        if delta > envelope.hotend_max_delta_c + EPS:
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "hotend_delta",
+                f"hotend {value:g} C is {delta:g} C from the job target "
+                f"{state.hotend_target_c:g} C, limit "
+                f"{envelope.hotend_max_delta_c:g} C",
+                value,
+                value,
+            )
+        if value > envelope.hotend_max_abs_c + EPS:
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "hotend_ceiling",
+                f"hotend {value:g} C is above the hard ceiling "
+                f"{envelope.hotend_max_abs_c:g} C",
+                value,
+                value,
+            )
+        return _ok(
+            index,
+            raw_text,
+            family,
+            "hotend_delta",
+            f"hotend {value:g} C is {delta:g} C from the job target and below "
+            f"{envelope.hotend_max_abs_c:g} C",
+            value,
+            value,
+        )
+
+    # SET_GCODE_OFFSET
+    if "MOVE" in params and params["MOVE"] not in (0.0, 1.0):
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "z_offset_move",
+            f"MOVE must be 0 or 1, got {params['MOVE']:g}",
+            params["MOVE"],
+        )
+    has_absolute = "Z" in params
+    has_relative = "Z_ADJUST" in params
+    if has_absolute == has_relative:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "z_offset_syntax",
+            "SET_GCODE_OFFSET needs exactly one of Z=<absolute> or "
+            "Z_ADJUST=<relative>",
+        )
+    current_total = state.z_offset_total_mm
+    if has_absolute:
+        new_total = params["Z"]
+        step = new_total - current_total
+        parsed = params["Z"]
+    else:
+        step = params["Z_ADJUST"]
+        new_total = current_total + step
+        parsed = step
+    if abs(step) > envelope.z_per_step_mm + EPS:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "z_offset_step",
+            f"Z offset moves {step:+g} mm in one step, limit "
+            f"{envelope.z_per_step_mm:g} mm",
+            parsed,
+            new_total,
+        )
+    if abs(new_total) > envelope.z_total_mm + EPS:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "z_offset_total",
+            f"Z offset would reach {new_total:+g} mm from print start, limit "
+            f"{envelope.z_total_mm:g} mm",
+            parsed,
+            new_total,
+        )
+    return _ok(
+        index,
+        raw_text,
+        family,
+        "z_offset_step",
+        f"Z offset moves {step:+g} mm to {new_total:+g} mm from print start, "
+        f"inside {envelope.z_per_step_mm:g} mm per step and "
+        f"{envelope.z_total_mm:g} mm total",
+        parsed,
+        new_total,
+    )
+
+
+def _allowed_params(family: str) -> set[str]:
+    if family == FAMILY_Z_OFFSET:
+        return {"Z", "Z_ADJUST", "MOVE"}
+    return {"S"}
+
+
+def validate_commands(
+    *,
+    plan_id: str,
+    layer: int,
+    commands: Sequence[Any],
+    state: ValidatorState,
+    envelope: Envelope,
+    replans_used: int = 0,
+) -> ValidationVerdict:
+    """Validate a whole plan. Refuse all of it or allow all of it."""
+    raw_commands = list(commands)
+    checks = tuple(
+        check_command(index, raw, state, envelope)
+        for index, raw in enumerate(raw_commands)
+    )
+
+    plan_rule: str | None = None
+    plan_reason: str | None = None
+    if not raw_commands:
+        plan_rule = "empty_command_set"
+        plan_reason = "the plan carries no commands"
+    elif len(raw_commands) > envelope.max_commands_per_cycle:
+        plan_rule = "max_commands_per_cycle"
+        plan_reason = (
+            f"{len(raw_commands)} commands in one cycle, limit "
+            f"{envelope.max_commands_per_cycle}"
+        )
+
+    allowed = plan_rule is None and all(check.allowed for check in checks)
+    if plan_rule is not None:
+        failed_rule: str | None = plan_rule
+        failed_reason: str | None = plan_reason
+    else:
+        first_refusal = next((check for check in checks if not check.allowed), None)
+        failed_rule = first_refusal.rule if first_refusal else None
+        failed_reason = first_refusal.reason if first_refusal else None
+
+    return ValidationVerdict(
+        plan_id=plan_id,
+        layer=layer,
+        allowed=allowed,
+        commands=checks,
+        failed_rule=failed_rule,
+        failed_reason=failed_reason,
+        replan_allowed=replans_used < envelope.max_replans,
+    )
+
+
+def validate_plan(
+    plan: "FixPlan",
+    state: ValidatorState,
+    envelope: Envelope,
+    replans_used: int = 0,
+) -> ValidationVerdict:
+    """Convenience wrapper. A plan that is not a plan is refused, not sent."""
+    if plan.decision != "plan":
+        return ValidationVerdict(
+            plan_id=plan.plan_id,
+            layer=plan.layer,
+            allowed=False,
+            commands=(),
+            failed_rule="empty_command_set",
+            failed_reason=(
+                f"decision is {plan.decision!r}, which carries no command to validate"
+            ),
+            replan_allowed=replans_used < envelope.max_replans,
+        )
+    return validate_commands(
+        plan_id=plan.plan_id,
+        layer=plan.layer,
+        commands=plan.commands,
+        state=state,
+        envelope=envelope,
+        replans_used=replans_used,
+    )
+```
+
+
+## `gbac/executor.py`
+
+```python
+"""Node 7, the executor. A thin wrapper around Moonraker's gcode script call.
+
+Three rules, and they are the whole module:
+
+  1. It sends only commands the validator allowed, in this same cycle.
+  2. It never sends a refused plan, and it raises rather than sending part of one.
+  3. In `dryrun` it sends nothing at all. The commands go to
+     runs/<id>/proposed.jsonl for a person to apply.
+
+The readback after the send is the evidence a fix landed. `ok` from
+gcode.script is not evidence, and neither is the planner's word.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .moonraker import MoonrakerClient, MoonrakerError, PrinterState
+from .validator import ValidationVerdict, parse_command
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    plan_id: str
+    layer: int
+    mode: str
+    sent: tuple[dict[str, Any], ...]
+    readback: dict[str, Any]
+    all_ok: bool
+    error: str | None
+    withheld: bool
+    resume_sent: bool
+    audit_events: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "layer": self.layer,
+            "mode": self.mode,
+            "sent": [dict(item) for item in self.sent],
+            "readback": self.readback,
+            "all_ok": self.all_ok,
+            "error": self.error,
+            "withheld": self.withheld,
+            "resume_sent": self.resume_sent,
+            "audit_events": [dict(item) for item in self.audit_events],
+        }
+
+
+def inverse_command(command: str, before: PrinterState) -> str | None:
+    """The command that puts a lever back where it was before the fix.
+
+    Used for a rollback when a fix made things worse or did nothing. The rollback
+    is not trusted either: it goes through the validator like any other command,
+    and a human is flagged if the validator refuses it.
+    """
+    family, _params, error = parse_command(command)
+    if error is not None:
+        return None
+    if family == "M221":
+        return f"M221 S{int(round(before.extrude_factor * 100))}"
+    if family == "M220":
+        return f"M220 S{int(round(before.speed_factor * 100))}"
+    if family == "M104":
+        return f"M104 S{int(round(before.hotend_target))}"
+    if family == "SET_GCODE_OFFSET":
+        return f"SET_GCODE_OFFSET Z={before.z_offset_mm:g}"
+    return None
+
+
+class Executor:
+    def __init__(
+        self,
+        client: MoonrakerClient,
+        *,
+        mode: str,
+        runs_dir: str | Path,
+        run_id: str,
+    ) -> None:
+        self.client = client
+        self.mode = mode
+        self.runs_dir = Path(runs_dir)
+        self.run_id = run_id
+
+    def execute(self, verdict: ValidationVerdict, layer: int) -> ExecutionResult:
+        if not verdict.allowed:
+            raise ValueError(
+                f"refusing to execute plan {verdict.plan_id}: the validator did "
+                f"not allow it ({verdict.failed_rule})"
+            )
+        commands = verdict.approved_commands
+
+        if self.mode == "dryrun":
+            path = self.runs_dir / self.run_id / "proposed.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "ts": datetime.now().astimezone().isoformat(
+                                timespec="seconds"
+                            ),
+                            "plan_id": verdict.plan_id,
+                            "layer": layer,
+                            "commands": list(commands),
+                            "note": "dryrun: apply by hand, nothing was sent",
+                        }
+                    )
+                    + "\n"
+                )
+            readback = self.client.state().to_dict()
+            return ExecutionResult(
+                plan_id=verdict.plan_id,
+                layer=layer,
+                mode=self.mode,
+                sent=(),
+                readback=readback,
+                all_ok=True,
+                error=None,
+                withheld=True,
+                resume_sent=False,
+                audit_events=(
+                    {
+                        "event": "command_withheld",
+                        "plan_id": verdict.plan_id,
+                        "commands": list(commands),
+                    },
+                ),
+            )
+
+        sent: list[dict[str, Any]] = []
+        error: str | None = None
+        for index, command in enumerate(commands):
+            entry: dict[str, Any] = {
+                "index": index,
+                "command": command,
+                "sent_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "http_status": None,
+                "moonraker_result": None,
+                "ok": False,
+            }
+            try:
+                entry["moonraker_result"] = self.client.gcode_script(command)
+                entry["http_status"] = 200
+                entry["ok"] = True
+            except MoonrakerError as exc:
+                entry["moonraker_result"] = str(exc)
+                error = str(exc)
+                sent.append(entry)
+                break
+            sent.append(entry)
+
+        readback = self.client.state().to_dict()
+        all_ok = len(sent) == len(commands) and all(item["ok"] for item in sent)
+        return ExecutionResult(
+            plan_id=verdict.plan_id,
+            layer=layer,
+            mode=self.mode,
+            sent=tuple(sent),
+            readback=readback,
+            all_ok=all_ok,
+            error=error,
+            withheld=False,
+            resume_sent=False,
+            audit_events=tuple(
+                {"event": "command_sent", **item} for item in sent if item["ok"]
+            ),
+        )
+
+    def resume(self) -> bool:
+        """Resume the print. Withheld in dryrun; recorded in mock."""
+        if self.mode == "dryrun":
+            return False
+        self.client.resume()
+        return True
+
+    def cancel(self) -> bool:
+        if self.mode == "dryrun":
+            return False
+        self.client.cancel()
+        return True
+```
+
+
+## `gbac/verifier.py`
+
+```python
+"""Node 8, the verifier. Code in version one.
+
+The design never fixed a tolerance for "did the defect region improve", and this
+module refuses to invent one. With no tolerance configured, the answer is
+`inconclusive` with reason `tolerance_unset`, and the supervisor flags a human.
+That is the honest answer until somebody measures a threshold on real frames.
+
+ScriptedVerifier is the simulator's Mode A oracle: it returns verdicts the harness
+told it to return, so the loop's failure paths can be tested with no GPU and no
+pixels. It is not a verifier and its output is not evidence about a print.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Mapping
+
+VERDICTS = ("better", "no_change", "worse", "inconclusive")
+
+
+@dataclass(frozen=True)
+class VerifyVerdict:
+    plan_id: str
+    layer: int
+    verdict: str
+    reason: str
+    defect_class: str | None
+    region: str
+    before_layer: int
+    after_layer: int
+    rollback: dict[str, Any] | None
+    tolerance_used: Any
+    attempt_outcome: str
+
+    def __post_init__(self) -> None:
+        if self.verdict not in VERDICTS:
+            raise ValueError(f"unknown verdict {self.verdict!r}")
+
+    def with_rollback(self, command: str | None, target_value: float | None) -> "VerifyVerdict":
+        if command is None:
+            return self
+        return replace(
+            self,
+            rollback={
+                "command": command,
+                "target_value": target_value,
+                "validated": False,
+            },
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan_id": self.plan_id,
+            "layer": self.layer,
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "defect_class": self.defect_class,
+            "region": self.region,
+            "before_layer": self.before_layer,
+            "after_layer": self.after_layer,
+            "rollback": self.rollback,
+            "tolerance_used": self.tolerance_used,
+            "attempt_outcome": self.attempt_outcome,
+        }
+
+
+class ScriptedVerifier:
+    """Mode A oracle. Deterministic, and deliberately not a measurement."""
+
+    def __init__(self, script: str | Mapping[tuple[int, int], str] = "better") -> None:
+        self.script = script
+
+    def verify(
+        self,
+        *,
+        plan_id: str,
+        before: Any,
+        after: Any,
+        fix: Mapping[str, Any],
+        defect_class: str | None,
+        region: str,
+        tolerance: Any = None,
+    ) -> VerifyVerdict:
+        before_layer = int(fix["before_layer"])
+        after_layer = int(fix["fix_layer"])
+        if isinstance(self.script, str):
+            verdict = self.script
+        else:
+            verdict = self.script.get((before_layer, after_layer), "better")
+        return VerifyVerdict(
+            plan_id=plan_id,
+            layer=after_layer,
+            verdict=verdict,
+            reason=f"scripted verdict {verdict!r} for layers {before_layer} to {after_layer}",
+            defect_class=defect_class,
+            region=region,
+            before_layer=before_layer,
+            after_layer=after_layer,
+            rollback=None,
+            tolerance_used="scripted",
+            attempt_outcome=verdict,
+        )
+
+
+class DifferenceVerifier:
+    """The real one, once somebody sets a tolerance.
+
+    `comparer(before, after, region)` returns a non-negative distance between the
+    defect patch and the same patch later. Smaller is better. Nothing supplies a
+    comparer yet, so this answers `inconclusive` rather than guessing.
+    """
+
+    def __init__(
+        self,
+        *,
+        tolerance: float | None = None,
+        comparer: Callable[[Any, Any, str], float] | None = None,
+    ) -> None:
+        self.tolerance = tolerance
+        self.comparer = comparer
+
+    def verify(
+        self,
+        *,
+        plan_id: str,
+        before: Any,
+        after: Any,
+        fix: Mapping[str, Any],
+        defect_class: str | None,
+        region: str,
+        tolerance: float | None = None,
+    ) -> VerifyVerdict:
+        before_layer = int(fix["before_layer"])
+        after_layer = int(fix["fix_layer"])
+        used = tolerance if tolerance is not None else self.tolerance
+
+        def answer(verdict: str, reason: str) -> VerifyVerdict:
+            return VerifyVerdict(
+                plan_id=plan_id,
+                layer=after_layer,
+                verdict=verdict,
+                reason=reason,
+                defect_class=defect_class,
+                region=region,
+                before_layer=before_layer,
+                after_layer=after_layer,
+                rollback=None,
+                tolerance_used=used,
+                attempt_outcome=verdict,
+            )
+
+        if used is None:
+            return answer(
+                "inconclusive",
+                "no tolerance is set for this defect class, so improvement cannot "
+                "be measured; the design leaves it undecided",
+            )
+        if self.comparer is None:
+            return answer(
+                "inconclusive",
+                "no image comparer is configured, so the two frames cannot be compared",
+            )
+        distance = float(self.comparer(before, after, region))
+        if distance <= used:
+            return answer("better", f"patch distance {distance:.4f} is within {used}")
+        if distance <= used * 2:
+            return answer(
+                "no_change", f"patch distance {distance:.4f} is not within {used}"
+            )
+        return answer(
+            "worse", f"patch distance {distance:.4f} is more than twice the tolerance"
+        )
+```
+
+
+## `gbac/supervisor.py`
+
+```python
+"""Node 9, the supervisor. Hard rules in code, a model later if it earns it.
+
+Every decision in this build is `decided_by: code_rule`. The model that the design
+reserves for the remaining calls has no authority here yet, and that is deliberate:
+routing is a safety surface.
+
+The rules that must never be softened:
+
+  - a safety flag means a human, never a resume;
+  - a pending rollback means a human, never a resume;
+  - a refused plan gets one replan, then a human;
+  - a fix that made things worse, or failed twice, gets rolled back and a human.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Sequence
+
+from .gate import ROUTE_PLAN, ROUTE_RESUME, GateVerdict
+from .validator import ValidationVerdict
+from .verifier import VerifyVerdict
+
+NEXT_STATES = frozenset(
+    {
+        "capture",
+        "vision",
+        "gate",
+        "info_agent",
+        "planner",
+        "validator",
+        "executor",
+        "verifier",
+        "resume",
+        "finish",
+        "human",
+    }
+)
+
+REASON_CODES = frozenset(
+    {
+        "clean_resume",
+        "defect_fixable",
+        "uncertain_retake",
+        "uncertain_escalate",
+        "fix_verified_resume",
+        "fix_failed_rollback",
+        "plan_rejected_replan",
+        "plan_rejected_escalate",
+        "mechanical_defect",
+        "safety_flag",
+        "retry_cap",
+    }
+)
+
+HUMAN_REASONS = frozenset(
+    {
+        "uncertain",
+        "mechanical_defect",
+        "fix_failed_twice",
+        "envelope_refusal",
+        "unassessable_twice",
+    }
+)
+
+
+@dataclass(frozen=True)
+class HumanFlag:
+    layer: int
+    images: tuple[str, ...]
+    vision_observation: str
+    reason: str
+    printer_state: dict[str, Any]
+    created_at: str = field(default_factory=lambda: datetime.now().astimezone().isoformat(timespec="seconds"))
+    cleared_at: str | None = None
+    cleared_by: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason not in HUMAN_REASONS:
+            raise ValueError(f"unknown human flag reason {self.reason!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer": self.layer,
+            "images": list(self.images),
+            "vision_observation": self.vision_observation,
+            "reason": self.reason,
+            "printer_state": self.printer_state,
+            "created_at": self.created_at,
+            "cleared_at": self.cleared_at,
+            "cleared_by": self.cleared_by,
+        }
+
+
+@dataclass(frozen=True)
+class Decision:
+    next: str
+    reason_code: str
+    reason: str
+    decided_by: str = "code_rule"
+    human_flag: HumanFlag | None = None
+    model: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.next not in NEXT_STATES:
+            raise ValueError(f"unknown next state {self.next!r}")
+        if self.reason_code not in REASON_CODES:
+            raise ValueError(f"unknown reason code {self.reason_code!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "next": self.next,
+            "reason_code": self.reason_code,
+            "reason": self.reason,
+            "decided_by": self.decided_by,
+            "human_flag": self.human_flag.to_dict() if self.human_flag else None,
+            "model": self.model,
+        }
+
+
+def decide_after_gate(
+    gate: GateVerdict,
+    *,
+    safety_flags: Sequence[str] = (),
+    pending_rollback: bool = False,
+    active_fix: dict[str, Any] | None = None,
+) -> Decision:
+    if safety_flags:
+        return Decision(
+            next="human",
+            reason_code="safety_flag",
+            reason=f"safety flags are set: {', '.join(safety_flags)}",
+        )
+    if pending_rollback:
+        return Decision(
+            next="human",
+            reason_code="safety_flag",
+            reason="a rollback is pending and has not been cleared by a person",
+        )
+    if gate.route == ROUTE_RESUME:
+        return Decision(
+            next="resume", reason_code="clean_resume", reason="the layer looks clean"
+        )
+    if gate.route == ROUTE_PLAN:
+        if active_fix is not None:
+            return Decision(
+                next="human",
+                reason_code="retry_cap",
+                reason=(
+                    "a fix is already active for "
+                    f"{active_fix.get('defect_class')} at layer "
+                    f"{active_fix.get('fix_layer')}; not stacking a second one"
+                ),
+            )
+        return Decision(
+            next="planner",
+            reason_code="defect_fixable",
+            reason=f"{gate.defect_class} is in the fixable set",
+        )
+    reason_code = "mechanical_defect" if gate.reason == "not_fixable_escalate" else "uncertain_escalate"
+    return Decision(
+        next="human",
+        reason_code=reason_code,
+        reason=f"gate escalated: {gate.reason}",
+    )
+
+
+def decide_after_validation(
+    verdict: ValidationVerdict, *, replans_used: int = 0
+) -> Decision:
+    if verdict.allowed:
+        return Decision(
+            next="executor",
+            reason_code="defect_fixable",
+            reason=f"{len(verdict.approved_commands)} command(s) inside the envelope",
+        )
+    if verdict.replan_allowed:
+        return Decision(
+            next="planner",
+            reason_code="plan_rejected_replan",
+            reason=f"refused by {verdict.failed_rule}: {verdict.failed_reason}",
+        )
+    return Decision(
+        next="human",
+        reason_code="plan_rejected_escalate",
+        reason=(
+            f"refused by {verdict.failed_rule}: {verdict.failed_reason}, and the "
+            "replan is already used"
+        ),
+    )
+
+
+def decide_after_verify(
+    verdict: VerifyVerdict, *, attempts_for_class: int
+) -> Decision:
+    if verdict.verdict == "better":
+        return Decision(
+            next="resume",
+            reason_code="fix_verified_resume",
+            reason=verdict.reason,
+        )
+    if verdict.verdict == "worse":
+        return Decision(
+            next="human",
+            reason_code="fix_failed_rollback",
+            reason=f"the fix made it worse: {verdict.reason}",
+        )
+    if verdict.verdict == "no_change":
+        if attempts_for_class >= 2:
+            return Decision(
+                next="human",
+                reason_code="retry_cap",
+                reason=f"the same fix failed twice: {verdict.reason}",
+            )
+        return Decision(
+            next="resume",
+            reason_code="fix_failed_rollback",
+            reason=f"no change, rolled back, one attempt left: {verdict.reason}",
+        )
+    return Decision(
+        next="human",
+        reason_code="uncertain_escalate",
+        reason=f"the result could not be judged: {verdict.reason}",
+    )
+```
+
+
+## `gbac/capture.py`
+
+```python
+"""Node 1, capture. Photograph the top layer and read printer state.
+
+The capture node does not know whether the frame is real or simulated: it is
+handed a FrameSource. That is the one rule the simulator spec sets for the camera
+contract, and it is why the same code runs against the replay folder, the sim
+camera and the printer's mjpg-streamer.
+
+Capture never moves the toolhead and never commands anything.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+import requests
+
+from .moonraker import MoonrakerClient, PrinterState
+
+
+class FrameMissing(RuntimeError):
+    """No frame for this layer, and no camera to take one."""
+
+
+@dataclass(frozen=True)
+class CaptureBundle:
+    run_id: str
+    layer: int
+    captured_at: str
+    mode: str
+    images: dict[str, dict[str, Any]]
+    state: dict[str, Any]
+    capture_attempt: int
+    head_parked_ack: bool | None
+    settle_ms: int
+    top_bytes: bytes = b""
+    front_bytes: bytes = b""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "layer": self.layer,
+            "captured_at": self.captured_at,
+            "mode": self.mode,
+            "images": self.images,
+            "state": self.state,
+            "capture_attempt": self.capture_attempt,
+            "head_parked_ack": self.head_parked_ack,
+            "settle_ms": self.settle_ms,
+        }
+
+
+class FrameSource(Protocol):
+    def frame(self, layer: int, attempt: int) -> bytes:
+        ...
+
+    def describe(self) -> str:
+        """One word for the audit log: replay, http or placeholder."""
+        ...
+
+
+class DirectoryFrameSource:
+    """Replay source: `<dir>/layer_0001.jpg`, `<dir>/layer_0002.jpg`, ..."""
+
+    def __init__(self, directory: str | Path) -> None:
+        self.directory = Path(directory)
+
+    def describe(self) -> str:
+        return "replay"
+
+    def frame(self, layer: int, attempt: int) -> bytes:
+        path = self.directory / f"layer_{layer:04d}.jpg"
+        if not path.exists():
+            raise FrameMissing(
+                f"no frame at {path}. Drop recorded frames here as "
+                "layer_0001.jpg, or set CAMERA_TOP_URL to a snapshot endpoint."
+            )
+        return path.read_bytes()
+
+
+class HttpFrameSource:
+    """mjpg-streamer snapshot: `http://<host>:8080/?action=snapshot`."""
+
+    def __init__(self, url: str, timeout_s: float = 5.0) -> None:
+        self.url = url
+        self.timeout_s = timeout_s
+
+    def describe(self) -> str:
+        return "http"
+
+    def frame(self, layer: int, attempt: int) -> bytes:
+        try:
+            response = requests.get(self.url, timeout=self.timeout_s)
+        except requests.RequestException as exc:
+            raise FrameMissing(f"snapshot failed at {self.url}: {exc}") from exc
+        if response.status_code >= 400:
+            raise FrameMissing(f"snapshot at {self.url} returned {response.status_code}")
+        return response.content
+
+
+class PlaceholderFrameSource:
+    """Deterministic bytes so the mock loop runs with no frames on disk.
+
+    This is NOT an image of a part and nothing may be measured from it. It exists
+    so `python -m gbac --mode mock` works on a fresh checkout, where the vision
+    node is a canned stub and the pixels are never read anyway.
+    """
+
+    def frame(self, layer: int, attempt: int) -> bytes:
+        return b"GBAC-PLACEHOLDER-FRAME-" + f"{layer:04d}".encode("ascii")
+
+    def describe(self) -> str:
+        return "placeholder"
+
+
+def _sha256(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _head_clear_of_part(
+    position: tuple[float, float, float],
+    bounds: tuple[float, float, float, float] | None,
+    margin_mm: float = 20.0,
+) -> bool | None:
+    """Is the nozzle clear of the part? Unknown without part bounds."""
+    if bounds is None:
+        return None
+    x_min, y_min, x_max, y_max = bounds
+    x, y = position[0], position[1]
+    return not (
+        x_min - margin_mm <= x <= x_max + margin_mm
+        and y_min - margin_mm <= y <= y_max + margin_mm
+    )
+
+
+class CaptureNode:
+    def __init__(
+        self,
+        client: MoonrakerClient,
+        frame_source: FrameSource,
+        *,
+        runs_dir: str | Path,
+        run_id: str,
+        mode: str,
+        settle_ms: int = 500,
+        part_bounds_mm: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        self.client = client
+        self.frame_source = frame_source
+        self.runs_dir = Path(runs_dir)
+        self.run_id = run_id
+        self.mode = mode
+        self.settle_ms = settle_ms
+        self.part_bounds_mm = part_bounds_mm
+
+    def capture(self, layer: int, attempt: int = 1) -> CaptureBundle:
+        state: PrinterState = self.client.state()
+        blob = self.frame_source.frame(layer, attempt)
+        directory = self.runs_dir / self.run_id
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"L{layer:03d}_top.jpg"
+        path.write_bytes(blob)
+        images = {
+            "top": {
+                "path": str(path),
+                "sha256": _sha256(blob),
+                "bytes": len(blob),
+                "status": (
+                    "placeholder"
+                    if self.frame_source.describe() == "placeholder"
+                    else "present"
+                ),
+                "source": self.frame_source.describe(),
+            },
+            "front": {
+                "path": None,
+                "sha256": None,
+                "bytes": 0,
+                "status": "not_configured",
+            },
+        }
+        return CaptureBundle(
+            run_id=self.run_id,
+            layer=layer,
+            captured_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            mode=self.mode,
+            images=images,
+            state=state.to_dict(),
+            capture_attempt=attempt,
+            head_parked_ack=_head_clear_of_part(state.position, self.part_bounds_mm),
+            settle_ms=self.settle_ms,
+            top_bytes=blob,
+        )
+```
+
+
+## `gbac/pipeline.py`
+
+```python
+"""The state machine. One inspection cycle, and the loop that drives it.
+
+The order inside a cycle is the design's, and it is not arbitrary:
+
+    pause -> park -> capture -> resume -> vision -> gate -> info -> planner
+          -> validator -> executor -> (next inspection) verify -> supervisor
+
+The model calls sit after the resume, because change 1 of the seven delay fixes is
+to move them out of the pause. The park macro and the slicer's layer-change block
+are NOT generated here: this repo consumes `pause_resume.is_paused` and a layer
+number, and the gcode that produces them lives in the slicer profile.
+
+Nothing in this module may bypass the validator. If a command is going to the
+printer, it arrived here as a ValidationVerdict that allowed it.
+"""
+
+from __future__ import annotations
+
+import secrets
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .audit import AuditLog
+from .capture import (
+    CaptureBundle,
+    CaptureNode,
+    DirectoryFrameSource,
+    HttpFrameSource,
+    PlaceholderFrameSource,
+)
+from .config import RunConfig
+from .envelope import Envelope
+from .executor import Executor, ExecutionResult, inverse_command
+from .gate import GateVerdict, evaluate
+from .info import build_context
+from .moonraker import HttpTransport, MoonrakerClient, PrinterState
+from .mock_transport import MockTransport
+from .planner import CannedPlanner, FixPlan, HttpPlanner
+from .supervisor import (
+    Decision,
+    HumanFlag,
+    decide_after_gate,
+    decide_after_validation,
+    decide_after_verify,
+)
+from .validator import ValidationVerdict, ValidatorState, validate_plan
+from .verifier import DifferenceVerifier, ScriptedVerifier, VerifyVerdict
+from .vision import CannedVision, HttpVision, VisionResult
+
+_HUMAN_REASON = {
+    "uncertain_escalate": "uncertain",
+    "mechanical_defect": "mechanical_defect",
+    "retry_cap": "fix_failed_twice",
+    "fix_failed_rollback": "fix_failed_twice",
+    "plan_rejected_escalate": "envelope_refusal",
+    "safety_flag": "fix_failed_twice",
+}
+
+
+def new_run_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    return f"run_{stamp}_{secrets.token_hex(3)}"
+
+
+class Pipeline:
+    def __init__(
+        self,
+        config: RunConfig,
+        *,
+        client: MoonrakerClient,
+        capture: CaptureNode,
+        vision: Any,
+        planner: Any,
+        verifier: Any,
+        audit: AuditLog,
+        envelope: Envelope,
+        run_id: str,
+    ) -> None:
+        self.config = config
+        self.client = client
+        self.capture = capture
+        self.vision = vision
+        self.planner = planner
+        self.verifier = verifier
+        self.audit = audit
+        self.envelope = envelope
+        self.run_id = run_id
+        self.executor = Executor(
+            client, mode=config.mode, runs_dir=config.runs_dir, run_id=run_id
+        )
+        self.state: dict[str, Any] = {
+            "captures": {},
+            "vision": {},
+            "gates": {},
+            "validations": [],
+            "executions": [],
+            "verifies": [],
+            "decisions": [],
+            "human_flags": [],
+            "active_fix": None,
+            "pending_rollback": None,
+            "safety_flags": [],
+            "counters": {
+                "retries": {"vision": 0, "capture": 0, "planner": 0, "validator": 0},
+                "attempts": {},
+                "replans_used": 0,
+            },
+        }
+        self._resumed_layers: set[int] = set()
+
+    # -- wiring -------------------------------------------------------------
+
+    @classmethod
+    def build(cls, config: RunConfig, *, run_id: str | None = None) -> "Pipeline":
+        run_id = run_id or new_run_id()
+        if config.mode == "mock":
+            client = MoonrakerClient(MockTransport())
+        else:
+            client = MoonrakerClient(
+                HttpTransport(config.endpoint.url, config.endpoint.timeout_s)
+            )
+        if config.camera.top_url:
+            frame_source: Any = HttpFrameSource(config.camera.top_url)
+        else:
+            frame_source = DirectoryFrameSource(config.frames_dir)
+            # A mock run on a fresh checkout has no frames on disk and no model to
+            # read them. dryrun and live still fail loudly, which is the point.
+            if config.mode == "mock" and not any(
+                Path(config.frames_dir).glob("*.jpg")
+            ):
+                frame_source = PlaceholderFrameSource()
+        capture = CaptureNode(
+            client,
+            frame_source,
+            runs_dir=config.runs_dir,
+            run_id=run_id,
+            mode=config.mode,
+            settle_ms=config.camera.settle_ms,
+            part_bounds_mm=config.job.part_bounds_mm,
+        )
+        if config.llm_base_url:
+            from .llm import LLMClient
+
+            llm = LLMClient(config.llm_base_url)
+            vision: Any = HttpVision(llm, config.vision_model)
+            planner: Any = HttpPlanner(llm, config.planner_model)
+        else:
+            fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+            vision = CannedVision(fixtures / "canned_vision.json")
+            planner = CannedPlanner(fixtures / "canned_plan.json")
+        verifier: Any = (
+            DifferenceVerifier(tolerance=config.verify_tolerance)
+            if config.verify_tolerance is not None
+            else ScriptedVerifier("better")
+        )
+        envelope = Envelope.load(config.envelope_path)
+        audit = AuditLog(
+            Path(config.runs_dir) / run_id / "audit.jsonl", run_id, config.mode
+        )
+        return cls(
+            config,
+            client=client,
+            capture=capture,
+            vision=vision,
+            planner=planner,
+            verifier=verifier,
+            audit=audit,
+            envelope=envelope,
+            run_id=run_id,
+        )
+
+    # -- one cycle ----------------------------------------------------------
+
+    def inspect(self, layer: int) -> dict[str, Any]:
+        bundle = self._capture(layer, attempt=1)
+        vision = self.vision.analyse(bundle, self.config.job)
+        self._record_vision(vision)
+
+        gate = evaluate(
+            vision,
+            envelope=self.envelope,
+            retake_count=0,
+            pending_rollback=self.state["pending_rollback"] is not None,
+        )
+        if gate.route == "retake":
+            self.state["counters"]["retries"]["capture"] += 1
+            bundle = self._capture(layer, attempt=2)
+            vision = self.vision.analyse(bundle, self.config.job)
+            self._record_vision(vision)
+            gate = evaluate(
+                vision,
+                envelope=self.envelope,
+                retake_count=1,
+                pending_rollback=self.state["pending_rollback"] is not None,
+            )
+        self.state["gates"][layer] = gate
+        self.audit.write(
+            stage="gate",
+            event="gate_verdict",
+            payload=gate.to_dict(),
+            layer=layer,
+            inputs_ref=gate.vision_ref,
+        )
+
+        # The frame is in hand, so the pause is over. Model calls run while the
+        # next layer prints.
+        self._resume(layer, reason="inspection frame captured")
+
+        due = self._verify_if_due(layer, bundle)
+        if due in ("resumed", "blocked"):
+            return {"layer": layer, "stopped_at": due}
+
+        decision = decide_after_gate(
+            gate,
+            safety_flags=self.state["safety_flags"],
+            pending_rollback=self.state["pending_rollback"] is not None,
+            active_fix=self.state["active_fix"],
+        )
+        self._record_decision(decision, layer)
+
+        if decision.next == "resume":
+            self._resume(layer, reason=decision.reason)
+        elif decision.next == "planner":
+            self._plan_and_apply(layer, gate)
+        else:
+            self._flag_human(layer, decision, vision, bundle)
+        return {"layer": layer, "gate": gate.to_dict()}
+
+    def run(self, max_layer: int | None = None) -> dict[str, Any]:
+        total = self.config.job.total_layers
+        last = max_layer if max_layer is not None else total
+        layer = self.config.inspect_every_layers
+        while layer <= last:
+            self.inspect(layer)
+            layer += self.config.inspect_every_layers
+        summary = self.summary()
+        self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        return summary
+
+    # -- planning -----------------------------------------------------------
+
+    def _plan_and_apply(self, layer: int, gate: GateVerdict) -> None:
+        context = build_context(
+            run_id=self.run_id,
+            layer=layer,
+            gate=gate,
+            state=self.client.state(),
+            job=self.config.job,
+            envelope=self.envelope,
+            fix_delay_layers=self.config.fix_delay_layers,
+        )
+        plan = self.planner.plan(context, attempt=1)
+        self.audit.write(
+            stage="planner",
+            event="plan_proposed",
+            payload=plan.to_dict(),
+            layer=layer,
+            model=plan.model,
+        )
+        verdict = self._validate(plan)
+        decision = decide_after_validation(
+            verdict, replans_used=self.state["counters"]["replans_used"]
+        )
+        if decision.next == "planner":
+            self.state["counters"]["replans_used"] += 1
+            self.state["counters"]["retries"]["planner"] += 1
+            self._record_decision(decision, layer)
+            plan = self.planner.plan(context, attempt=2)
+            self.audit.write(
+                stage="planner",
+                event="plan_proposed",
+                payload=plan.to_dict(),
+                layer=layer,
+                model=plan.model,
+            )
+            verdict = self._validate(plan)
+            decision = decide_after_validation(
+                verdict, replans_used=self.state["counters"]["replans_used"]
+            )
+
+        if decision.next != "executor":
+            self._record_decision(decision, layer)
+            self._flag_human(layer, decision, self.state["vision"].get(layer), None)
+            return
+
+        before = self.client.state()
+        result = self.executor.execute(verdict, layer)
+        self.state["executions"].append(result)
+        for event in result.audit_events:
+            self.audit.write(
+                stage="executor",
+                event=event["event"],
+                payload=event,
+                layer=layer,
+                inputs_ref=verdict.plan_id,
+            )
+        if not result.all_ok:
+            self.state["safety_flags"].append(f"send_failed_at_layer_{layer}")
+            self._flag_human(
+                layer,
+                Decision(
+                    next="human",
+                    reason_code="safety_flag",
+                    reason=f"a command failed to send: {result.error}",
+                ),
+                self.state["vision"].get(layer),
+                None,
+            )
+            return
+
+        self._record_decision(decision, layer)
+        attempts = self.state["counters"]["attempts"]
+        attempts[gate.defect_class or "unknown"] = (
+            attempts.get(gate.defect_class or "unknown", 0) + 1
+        )
+        self.state["active_fix"] = {
+            "plan_id": plan.plan_id,
+            "defect_class": gate.defect_class,
+            "region": gate.region,
+            "before_layer": layer,
+            "fix_layer": plan.fix_layer,
+            "commands": list(plan.commands),
+            "before_state": before.to_dict(),
+            "withheld": result.withheld,
+        }
+        self._resume(layer, reason="fix queued")
+
+    def _validate(self, plan: FixPlan) -> ValidationVerdict:
+        state = self.client.state()
+        verdict = validate_plan(
+            plan,
+            ValidatorState(
+                hotend_target_c=state.hotend_target,
+                z_offset_total_mm=state.z_offset_mm,
+                extrude_factor=state.extrude_factor,
+                speed_factor=state.speed_factor,
+            ),
+            self.envelope,
+            replans_used=self.state["counters"]["replans_used"],
+        )
+        self.state["validations"].append(verdict)
+        self.audit.write(
+            stage="validator",
+            event="command_validated" if verdict.allowed else "command_rejected",
+            payload=verdict.to_dict(),
+            layer=plan.layer,
+            inputs_ref=plan.plan_id,
+        )
+        return verdict
+
+    # -- verification -------------------------------------------------------
+
+    def _verify_if_due(
+        self, layer: int, bundle: CaptureBundle
+    ) -> str | None:
+        fix = self.state["active_fix"]
+        if not fix or layer < int(fix["fix_layer"]):
+            return None
+        vision = self.state["vision"].get(layer)
+        verdict: VerifyVerdict = self.verifier.verify(
+            plan_id=fix["plan_id"],
+            before=self.state["captures"].get(int(fix["before_layer"])),
+            after=bundle,
+            fix=fix,
+            defect_class=fix["defect_class"],
+            region=fix["region"],
+            tolerance=self.config.verify_tolerance,
+        )
+        self.state["verifies"].append(verdict)
+        self.audit.write(
+            stage="verifier",
+            event="fix_verified",
+            payload=verdict.to_dict(),
+            layer=layer,
+            inputs_ref=fix["plan_id"],
+        )
+        attempts = self.state["counters"]["attempts"].get(
+            str(fix["defect_class"]), 0
+        )
+        decision = decide_after_verify(verdict, attempts_for_class=attempts)
+        self._record_decision(decision, layer)
+
+        if verdict.verdict == "better":
+            self.state["active_fix"] = None
+            self._resume(layer, reason=decision.reason)
+            return "resumed"
+
+        # worse, no_change or inconclusive: put the lever back before anything else
+        command = inverse_command(
+            str(fix["commands"][0]), self._state_from(fix["before_state"])
+        )
+        if command is not None:
+            rollback_verdict = validate_plan(
+                FixPlan(
+                    plan_id=f"{fix['plan_id']}_rollback",
+                    layer=layer,
+                    decision="plan",
+                    diagnosis="rollback",
+                    commands=(command,),
+                    rationale="restore the value from before the fix",
+                    needs_human=False,
+                    expected_effect="none",
+                    fix_layer=layer,
+                    model="code",
+                ),
+                ValidatorState(
+                    hotend_target_c=self.client.state().hotend_target,
+                    z_offset_total_mm=self.client.state().z_offset_mm,
+                ),
+                self.envelope,
+                replans_used=0,
+            )
+            self.state["validations"].append(rollback_verdict)
+            if rollback_verdict.allowed:
+                result: ExecutionResult = self.executor.execute(rollback_verdict, layer)
+                self.state["executions"].append(result)
+                verdict = verdict.with_rollback(command, None)
+                self.audit.write(
+                    stage="verifier",
+                    event="fix_rolled_back",
+                    payload={"plan_id": fix["plan_id"], "command": command},
+                    layer=layer,
+                    inputs_ref=fix["plan_id"],
+                )
+            else:
+                self._flag_human(
+                    layer,
+                    Decision(
+                        next="human",
+                        reason_code="plan_rejected_escalate",
+                        reason=(
+                            "the rollback itself was refused: "
+                            f"{rollback_verdict.failed_reason}"
+                        ),
+                    ),
+                    vision,
+                    bundle,
+                )
+                self.state["pending_rollback"] = {"plan_id": fix["plan_id"]}
+                self.state["active_fix"] = None
+                return "blocked"
+
+        self.state["pending_rollback"] = {"plan_id": fix["plan_id"]}
+        self.state["active_fix"] = None
+        self._flag_human(layer, decision, vision, bundle)
+        return "blocked"
+
+    # -- helpers ------------------------------------------------------------
+
+    def _state_from(self, snapshot: dict[str, Any]) -> PrinterState:
+        """Rebuild the pre-fix state from the snapshot taken before the send."""
+        status = {
+            "print_stats": {
+                "state": snapshot.get("state", "printing"),
+                "print_duration": snapshot.get("print_duration", 0.0),
+            },
+            "pause_resume": {"is_paused": snapshot.get("is_paused", False)},
+            "toolhead": {
+                "position": snapshot.get("position", [0, 0, 0]),
+                "homed_axes": snapshot.get("homed_axes", ""),
+            },
+            "gcode_move": {
+                "extrude_factor": snapshot.get("extrude_factor", 1.0),
+                "speed_factor": snapshot.get("speed_factor", 1.0),
+                "homing_origin": [0.0, 0.0, snapshot.get("z_offset_mm", 0.0)],
+            },
+            "extruder": {
+                "temperature": snapshot.get("hotend_temperature", 0.0),
+                "target": snapshot.get("hotend_target", 0.0),
+            },
+            "heater_bed": {
+                "temperature": snapshot.get("bed_temperature", 0.0),
+                "target": snapshot.get("bed_target", 0.0),
+            },
+        }
+        return PrinterState.from_status(status)
+
+    def _capture(self, layer: int, attempt: int) -> CaptureBundle:
+        bundle = self.capture.capture(layer, attempt)
+        self.state["captures"][layer] = bundle
+        self.audit.write(
+            stage="capture",
+            event="layer_captured",
+            payload=bundle.to_dict(),
+            layer=layer,
+        )
+        return bundle
+
+    def _record_vision(self, vision: VisionResult) -> None:
+        self.state["vision"][vision.layer] = vision
+        self.audit.write(
+            stage="vision",
+            event="vision_result",
+            payload=vision.to_dict(),
+            layer=vision.layer,
+            model=vision.model,
+            inputs_ref=vision.images_ref,
+        )
+
+    def _record_decision(self, decision: Decision, layer: int) -> None:
+        self.state["decisions"].append(decision)
+        self.audit.write(
+            stage="supervisor",
+            event="supervisor_decision",
+            payload=decision.to_dict(),
+            layer=layer,
+            model=decision.model,
+        )
+
+    def _resume(self, layer: int, *, reason: str) -> None:
+        if layer in self._resumed_layers:
+            return
+        sent = self.executor.resume()
+        self._resumed_layers.add(layer)
+        self.audit.write(
+            stage="supervisor",
+            event="print_resumed",
+            payload={"reason": reason, "sent": sent},
+            layer=layer,
+        )
+
+    def _flag_human(
+        self,
+        layer: int,
+        decision: Decision,
+        vision: VisionResult | None,
+        bundle: CaptureBundle | None,
+    ) -> None:
+        bundle = bundle or self.state["captures"].get(layer)
+        images: tuple[str, ...] = ()
+        if bundle is not None:
+            top = bundle.images.get("top", {})
+            if top.get("path"):
+                images = (str(top["path"]),)
+        flag = HumanFlag(
+            layer=layer,
+            images=images,
+            vision_observation=vision.summary if vision else "",
+            reason=_HUMAN_REASON.get(decision.reason_code, "uncertain"),
+            printer_state=self.client.state().to_dict(),
+        )
+        self.state["human_flags"].append(flag)
+        self.audit.write(
+            stage="supervisor",
+            event="human_flagged",
+            payload=flag.to_dict(),
+            layer=layer,
+        )
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "mode": self.config.mode,
+            "layers_inspected": sorted(self.state["captures"]),
+            "plans_proposed": len(self.state["validations"]),
+            "plans_allowed": sum(1 for v in self.state["validations"] if v.allowed),
+            "plans_refused": sum(1 for v in self.state["validations"] if not v.allowed),
+            "commands_sent": sum(len(e.sent) for e in self.state["executions"]),
+            "verifies": [v.verdict for v in self.state["verifies"]],
+            "human_flags": len(self.state["human_flags"]),
+            "safety_flags": list(self.state["safety_flags"]),
+            "audit_path": str(self.audit.path),
+        }
+```
+
+
+## `gbac/cli.py`
+
+```python
+"""Command line entry point: `python -m gbac`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+from .capture import FrameMissing
+from .config import ConfigError, Job, from_env
+from .moonraker import MoonrakerError
+from .pipeline import Pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gbac",
+        description=(
+            "Run the defect loop. mock needs nothing, dryrun reads a real "
+            "Moonraker and sends nothing, live sends."
+        ),
+    )
+    parser.add_argument("--mode", choices=("mock", "dryrun", "live"))
+    parser.add_argument("--max-layer", type=int, default=None)
+    parser.add_argument("--job", type=Path, help="job file, JSON")
+    parser.add_argument("--envelope", type=Path, help="envelope file, JSON")
+    parser.add_argument("--frames-dir", type=Path, help="replay frames folder")
+    parser.add_argument("--runs-dir", type=Path, help="where runs are written")
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--moonraker-url", default=None)
+    parser.add_argument("--inspect-every", type=int, default=None)
+    parser.add_argument(
+        "--verify-tolerance",
+        type=float,
+        default=None,
+        help="leave unset: the design has not fixed a tolerance",
+    )
+    return parser
+
+
+def apply_args(config, args: argparse.Namespace):
+    if args.mode:
+        config = config.with_mode(args.mode)
+    if args.job:
+        config = config.with_job(Job.load(args.job))
+    if args.envelope:
+        config = replace(config, envelope_path=args.envelope)
+    if args.frames_dir:
+        config = replace(config, frames_dir=args.frames_dir)
+    if args.runs_dir:
+        config = replace(config, runs_dir=args.runs_dir)
+    if args.moonraker_url:
+        config = replace(
+            config,
+            endpoint=replace(config.endpoint, url=args.moonraker_url),
+        )
+    if args.inspect_every:
+        config = replace(config, inspect_every_layers=args.inspect_every)
+    if args.verify_tolerance is not None:
+        config = replace(config, verify_tolerance=args.verify_tolerance)
+    return config
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        config = apply_args(from_env(), args)
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        pipeline = Pipeline.build(config, run_id=args.run_id)
+        if config.mode != "mock":
+            pipeline.client.assert_ready()
+            pipeline.client.assert_objects()
+        summary = pipeline.run(args.max_layer)
+    except (MoonrakerError, FrameMissing) as exc:
+        print(f"stopped: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=2, default=str))
+    return 0
+```
+
+
+## `gbac/__main__.py`
+
+```python
+import sys
+
+from .cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+
+## `fixtures/canned_vision.json`
+
+```json
+{
+  "default": {
+    "assessable": true,
+    "primary_class": "clean",
+    "also_visible": [],
+    "severity": "none",
+    "confidence": "high",
+    "region": "full",
+    "location": "top surface, whole part",
+    "evidence": ["top skin lines are continuous and evenly spaced across the part"],
+    "hypotheses": [],
+    "temporal": "unknown",
+    "image_limits": [],
+    "summary": "Top surface is intact with no visible defect."
+  },
+  "by_layer": {
+    "20": {
+      "assessable": true,
+      "primary_class": "under_extrusion",
+      "also_visible": [],
+      "severity": "minor",
+      "confidence": "high",
+      "region": "center",
+      "location": "top skin, centre of the cube",
+      "evidence": [
+        "thin gaps between adjacent infill lines across the centre, about one line wide"
+      ],
+      "hypotheses": ["possibly flow sits slightly under target for this filament"],
+      "temporal": "new",
+      "image_limits": [],
+      "summary": "Top skin shows line gaps consistent with mild under-extrusion; the rest of the surface is intact."
+    }
+  }
+}
+```
+
+
+## `fixtures/canned_plan.json`
+
+```json
+{
+  "default": {
+    "decision": "wait",
+    "diagnosis": "no fixable defect on this layer",
+    "commands": [],
+    "rationale": "nothing to change on a clean layer",
+    "needs_human": false,
+    "expected_effect": "none"
+  },
+  "by_layer": {
+    "20": {
+      "decision": "plan",
+      "diagnosis": "top skin shows line gaps at the current flow, consistent with mild under-extrusion",
+      "commands": ["M221 S105"],
+      "rationale": "one small flow step is the least invasive correction for mild line gaps",
+      "needs_human": false,
+      "expected_effect": "gaps close within two to three layers as flow rises"
+    }
+  },
+  "replan": {
+    "decision": "plan",
+    "diagnosis": "same defect, second attempt at a smaller step",
+    "commands": ["M221 S103"],
+    "rationale": "the first proposal was refused, so take a smaller step",
+    "needs_human": false,
+    "expected_effect": "gaps narrow slightly"
+  }
+}
+```
+
+
+## `fixtures/frames/README.md`
+
+```markdown
+Drop recorded top-down frames here as `layer_0001.jpg`, `layer_0002.jpg`, ...
+
+That is the replay frame source from the simulator spec (section 5.1) and the format
+you will use for frames recorded on the real printer. Nothing decodes the pixels yet;
+the vision node is a stub, so any file bytes will do until the model is wired in.
+```
+
+
+## `conftest.py`
+
+```python
+# Present so pytest puts the repo root on sys.path. The package is imported as
+# `gbac` from a clean checkout, with no install step.
+```
+
+
+## `tests/conftest.py`
+
+```python
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from gbac.config import Job  # noqa: E402
+from gbac.envelope import Envelope  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def repo_root() -> Path:
+    return ROOT
+
+
+@pytest.fixture(scope="session")
+def envelope() -> Envelope:
+    return Envelope.load(ROOT / "configs" / "envelope.json")
+
+
+@pytest.fixture(scope="session")
+def job() -> Job:
+    return Job.load(ROOT / "configs" / "job.example.json")
+
+
+@pytest.fixture
+def frames_dir(tmp_path: Path) -> Path:
+    """A replay folder with a frame for every layer the tests inspect."""
+    directory = tmp_path / "frames"
+    directory.mkdir()
+    for layer in range(1, 61):
+        (directory / f"layer_{layer:04d}.jpg").write_bytes(
+            b"\xff\xd8\xff\xe0" + bytes([layer % 256]) * 32
+        )
+    return directory
+```
+
+
+## `tests/test_validator.py`
+
+```python
+"""Every envelope limit, at the boundary, inside it and beyond it.
+
+If one of these goes red, the safety envelope changed and the change was not
+approved. That is the whole point of the file.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from gbac import contracts
+from gbac.envelope import Envelope
+from gbac.planner import FixPlan
+from gbac.validator import (
+    RULES,
+    ValidatorState,
+    check_command,
+    parse_command,
+    validate_commands,
+    validate_plan,
+)
+
+STATE = ValidatorState(hotend_target_c=205.0, z_offset_total_mm=0.0)
+
+
+def check(raw, *, state: ValidatorState = STATE, envelope: Envelope):
+    return check_command(0, raw, state, envelope)
+
+
+# -- the envelope itself ----------------------------------------------------
+
+
+def test_envelope_numbers_match_the_approved_table(envelope: Envelope) -> None:
+    assert (envelope.flow_min, envelope.flow_max) == (90, 110)
+    assert (envelope.speed_min, envelope.speed_max) == (80, 110)
+    assert envelope.hotend_max_delta_c == 15
+    assert envelope.hotend_max_abs_c == 260
+    assert envelope.z_per_step_mm == 0.05
+    assert envelope.z_total_mm == 0.2
+    assert envelope.max_commands_per_cycle == 2
+    assert envelope.allowlist == {"M221", "M220", "M104", "SET_GCODE_OFFSET"}
+
+
+def test_fixable_set_is_the_three_print_parameter_classes(envelope: Envelope) -> None:
+    assert envelope.fixable_classes == {
+        "under_extrusion",
+        "over_extrusion",
+        "stringing_oozing",
+    }
+    assert "warping_detachment" not in envelope.fixable_classes
+
+
+# -- flow, M221 -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [90, 100, 105, 110])
+def test_flow_at_and_inside_bounds_is_allowed(value: int, envelope: Envelope) -> None:
+    result = check(f"M221 S{value}", envelope=envelope)
+    assert result.allowed is True
+    assert result.rule == "flow_range"
+    assert result.resulting_value == value
+
+
+@pytest.mark.parametrize("value", [89, 80, 111, 130, 0])
+def test_flow_outside_bounds_is_refused(value: int, envelope: Envelope) -> None:
+    result = check(f"M221 S{value}", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "flow_range"
+    assert f"{value}" in result.reason
+
+
+# -- speed, M220 ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [80, 100, 110])
+def test_speed_at_and_inside_bounds_is_allowed(value: int, envelope: Envelope) -> None:
+    result = check(f"M220 S{value}", envelope=envelope)
+    assert result.allowed is True
+    assert result.rule == "speed_range"
+
+
+@pytest.mark.parametrize("value", [79, 111, 50])
+def test_speed_outside_bounds_is_refused(value: int, envelope: Envelope) -> None:
+    result = check(f"M220 S{value}", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "speed_range"
+
+
+# -- hotend, M104 -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [190, 195, 205, 215, 220])
+def test_hotend_within_fifteen_degrees_is_allowed(
+    value: int, envelope: Envelope
+) -> None:
+    result = check(f"M104 S{value}", envelope=envelope)
+    assert result.allowed is True
+    assert result.rule == "hotend_delta"
+
+
+@pytest.mark.parametrize("value", [189, 221, 230, 0])
+def test_hotend_beyond_fifteen_degrees_is_refused(
+    value: int, envelope: Envelope
+) -> None:
+    result = check(f"M104 S{value}", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "hotend_delta"
+
+
+def test_hotend_ceiling_applies_above_the_delta_rule(envelope: Envelope) -> None:
+    # target 250: 265 is inside the 15 C delta but above the 260 C ceiling
+    hot = ValidatorState(hotend_target_c=250.0, z_offset_total_mm=0.0)
+    refused = check("M104 S265", state=hot, envelope=envelope)
+    assert refused.allowed is False
+    assert refused.rule == "hotend_ceiling"
+    allowed = check("M104 S260", state=hot, envelope=envelope)
+    assert allowed.allowed is True
+
+
+# -- Z offset ---------------------------------------------------------------
+
+
+def test_z_offset_step_at_the_boundary_is_allowed(envelope: Envelope) -> None:
+    for command in ("SET_GCODE_OFFSET Z=0.05", "SET_GCODE_OFFSET Z=-0.05"):
+        result = check(command, envelope=envelope)
+        assert result.allowed is True
+        assert result.rule == "z_offset_step"
+
+
+def test_z_offset_step_beyond_the_boundary_is_refused(envelope: Envelope) -> None:
+    result = check("SET_GCODE_OFFSET Z=0.06", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "z_offset_step"
+
+
+def test_z_offset_total_at_the_boundary_is_allowed(envelope: Envelope) -> None:
+    near = ValidatorState(hotend_target_c=205.0, z_offset_total_mm=0.15)
+    result = check("SET_GCODE_OFFSET Z=0.2", state=near, envelope=envelope)
+    assert result.allowed is True
+    assert result.resulting_value == pytest.approx(0.2)
+
+
+def test_z_offset_total_beyond_the_boundary_is_refused(envelope: Envelope) -> None:
+    near = ValidatorState(hotend_target_c=205.0, z_offset_total_mm=0.19)
+    result = check("SET_GCODE_OFFSET Z_ADJUST=0.03", state=near, envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "z_offset_total"
+
+
+def test_z_adjust_is_relative_and_z_is_absolute(envelope: Envelope) -> None:
+    base = ValidatorState(hotend_target_c=205.0, z_offset_total_mm=-0.04)
+    relative = check("SET_GCODE_OFFSET Z_ADJUST=0.02", state=base, envelope=envelope)
+    assert relative.allowed is True
+    assert relative.resulting_value == pytest.approx(-0.02)
+    absolute = check("SET_GCODE_OFFSET Z=0.0", state=base, envelope=envelope)
+    assert absolute.allowed is True
+    assert absolute.resulting_value == pytest.approx(0.0)
+
+
+def test_z_offset_needs_exactly_one_of_z_or_z_adjust(envelope: Envelope) -> None:
+    assert check("SET_GCODE_OFFSET", envelope=envelope).rule == "z_offset_syntax"
+    both = check("SET_GCODE_OFFSET Z=0.01 Z_ADJUST=0.01", envelope=envelope)
+    assert both.allowed is False
+    assert both.rule == "z_offset_syntax"
+
+
+def test_z_offset_move_parameter_must_be_zero_or_one(envelope: Envelope) -> None:
+    assert check("SET_GCODE_OFFSET Z=0.01 MOVE=1", envelope=envelope).allowed is True
+    bad = check("SET_GCODE_OFFSET Z=0.01 MOVE=2", envelope=envelope)
+    assert bad.allowed is False
+    assert bad.rule == "z_offset_move"
+
+
+def test_z_offset_refuses_axis_parameters(envelope: Envelope) -> None:
+    result = check("SET_GCODE_OFFSET X=1", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "unsupported_parameter"
+
+
+# -- allowlist --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "M84",
+        "G28",
+        "M112",
+        "M600",
+        "M500",
+        "RESTART",
+        "FIRMWARE_RESTART",
+        "G1 X10 Y10",
+        "SET_VELOCITY_LIMIT ACCEL=1000",
+        "M117 hello",
+    ],
+)
+def test_anything_not_allowlisted_is_refused(command: str, envelope: Envelope) -> None:
+    result = check(command, envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "allowlist"
+
+
+# -- parsing ----------------------------------------------------------------
+
+
+def test_two_commands_in_one_string_are_refused(envelope: Envelope) -> None:
+    result = check("M104 S205 M221 S105", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "parse"
+    assert "more than one command" in result.reason
+
+
+def test_missing_parameter_is_refused(envelope: Envelope) -> None:
+    result = check("M221", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "missing_parameter"
+
+
+def test_unreadable_parameter_is_refused(envelope: Envelope) -> None:
+    result = check("M221 Sfast", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "parse"
+
+
+def test_extra_parameter_is_refused(envelope: Envelope) -> None:
+    result = check("M221 S105 X1", envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "unsupported_parameter"
+
+
+@pytest.mark.parametrize("raw", ["", "   ", None, 105])
+def test_empty_or_non_string_is_refused(raw, envelope: Envelope) -> None:
+    result = check(raw, envelope=envelope)
+    assert result.allowed is False
+    assert result.rule == "parse"
+
+
+def test_case_and_spacing_do_not_matter(envelope: Envelope) -> None:
+    assert check("m221 s105", envelope=envelope).allowed is True
+    assert check("M221 S 105", envelope=envelope).allowed is True
+    assert check("  M221   S105  ", envelope=envelope).allowed is True
+
+
+def test_parse_command_returns_family_and_params() -> None:
+    family, params, error = parse_command("SET_GCODE_OFFSET Z_ADJUST=0.03")
+    assert error is None
+    assert family == "SET_GCODE_OFFSET"
+    assert params == {"Z_ADJUST": 0.03}
+
+
+# -- plan level -------------------------------------------------------------
+
+
+def plan_verdict(commands, envelope: Envelope, replans_used: int = 0):
+    return validate_commands(
+        plan_id="plan_test",
+        layer=87,
+        commands=commands,
+        state=STATE,
+        envelope=envelope,
+        replans_used=replans_used,
+    )
+
+
+def test_two_commands_in_one_cycle_are_allowed(envelope: Envelope) -> None:
+    verdict = plan_verdict(["M221 S105", "M220 S95"], envelope)
+    assert verdict.allowed is True
+    assert verdict.approved_commands == ("M221 S105", "M220 S95")
+    assert verdict.failed_rule is None
+
+
+def test_three_commands_are_refused(envelope: Envelope) -> None:
+    verdict = plan_verdict(["M221 S105", "M220 S95", "M104 S210"], envelope)
+    assert verdict.allowed is False
+    assert verdict.failed_rule == "max_commands_per_cycle"
+    assert len(verdict.commands) == 3
+
+
+def test_empty_plan_is_refused(envelope: Envelope) -> None:
+    verdict = plan_verdict([], envelope)
+    assert verdict.allowed is False
+    assert verdict.failed_rule == "empty_command_set"
+    assert verdict.approved_commands == ()
+
+
+def test_all_or_nothing(envelope: Envelope) -> None:
+    verdict = plan_verdict(["M221 S105", "M104 S300"], envelope)
+    assert verdict.allowed is False
+    assert verdict.commands[0].allowed is True
+    assert verdict.commands[1].allowed is False
+    assert verdict.failed_rule == "hotend_delta"
+    # the good half is never released for sending
+    assert verdict.approved_commands == ()
+
+
+def test_failed_rule_is_the_first_refusal(envelope: Envelope) -> None:
+    verdict = plan_verdict(["M221 S200", "M220 S50"], envelope)
+    assert verdict.failed_rule == "flow_range"
+
+
+def test_replan_allowed_flag(envelope: Envelope) -> None:
+    assert plan_verdict(["M221 S105"], envelope, replans_used=0).replan_allowed is True
+    assert plan_verdict(["M221 S105"], envelope, replans_used=1).replan_allowed is False
+
+
+def test_verdict_matches_its_schema(envelope: Envelope) -> None:
+    allowed = plan_verdict(["M221 S105"], envelope)
+    refused = plan_verdict(["M221 S300"], envelope)
+    contracts.validate(contracts.VALIDATION_VERDICT, allowed.to_dict())
+    contracts.validate(contracts.VALIDATION_VERDICT, refused.to_dict())
+
+
+def test_every_refusal_uses_a_named_rule(envelope: Envelope) -> None:
+    for command in (
+        "M84",
+        "M221",
+        "M221 Sfast",
+        "M221 S105 X1",
+        "M221 S200",
+        "M220 S50",
+        "M104 S300",
+        "SET_GCODE_OFFSET",
+        "SET_GCODE_OFFSET X=1",
+        "SET_GCODE_OFFSET Z=0.09",
+    ):
+        result = check(command, envelope=envelope)
+        assert result.allowed is False, command
+        assert result.rule in RULES, command
+        assert result.reason, command
+
+
+# -- the plan wrapper -------------------------------------------------------
+
+
+def make_plan(commands, decision: str = "plan") -> FixPlan:
+    return FixPlan(
+        plan_id="plan_test",
+        layer=87,
+        decision=decision,
+        diagnosis="test",
+        commands=tuple(commands),
+        rationale="test",
+        needs_human=False,
+        expected_effect="test",
+        fix_layer=92,
+        model="test",
+    )
+
+
+def test_validate_plan_wraps_the_command_check(envelope: Envelope) -> None:
+    verdict = validate_plan(make_plan(["M221 S105"]), STATE, envelope)
+    assert verdict.allowed is True
+    assert verdict.plan_id == "plan_test"
+
+
+def test_a_wait_decision_has_nothing_to_validate(envelope: Envelope) -> None:
+    verdict = validate_plan(make_plan([], decision="wait"), STATE, envelope)
+    assert verdict.allowed is False
+    assert "wait" in (verdict.failed_reason or "")
+```
+
+
+## `tests/test_gate.py`
+
+```python
+"""The gate decides what is allowed to reach the planner.
+
+Two rules matter most here: assessable is checked before the class, and low
+confidence never authorises a fix.
+"""
+
+from __future__ import annotations
+
+from gbac.envelope import Envelope
+from gbac.gate import evaluate
+from gbac.vision import VisionResult
+
+CLEAN = {
+    "assessable": True,
+    "primary_class": "clean",
+    "also_visible": [],
+    "severity": "none",
+    "confidence": "high",
+    "region": "full",
+    "location": "top surface, whole part",
+    "evidence": ["lines are continuous"],
+    "hypotheses": [],
+    "temporal": "unknown",
+    "image_limits": [],
+    "summary": "No defect visible.",
+}
+
+
+def vision(**overrides) -> VisionResult:
+    report = {**CLEAN, **overrides}
+    return VisionResult(
+        layer=20,
+        report=report,
+        parse_ok=True,
+        parse_error=None,
+        model="test",
+        prompt_hash="sha256:test",
+        latency_ms=1,
+        images_ref="state.captures[20]",
+    )
+
+
+def route(result: VisionResult, envelope: Envelope, **kwargs):
+    return evaluate(result, envelope=envelope, **kwargs)
+
+
+def test_clean_resumes(envelope: Envelope) -> None:
+    verdict = route(vision(), envelope)
+    assert verdict.route == "resume"
+    assert verdict.reason == "clean_resume"
+    assert verdict.fixable is False
+
+
+def test_fixable_defect_routes_to_the_planner(envelope: Envelope) -> None:
+    for defect in ("under_extrusion", "over_extrusion", "stringing_oozing"):
+        verdict = route(vision(primary_class=defect, severity="minor"), envelope)
+        assert verdict.route == "plan", defect
+        assert verdict.reason == "defect_fixable"
+        assert verdict.fixable is True
+        assert verdict.defect_class == defect
+
+
+def test_mechanical_defect_escalates_with_no_command(envelope: Envelope) -> None:
+    for defect in ("warping_detachment", "spaghetti"):
+        verdict = route(vision(primary_class=defect, severity="severe"), envelope)
+        assert verdict.route == "escalate", defect
+        assert verdict.reason == "not_fixable_escalate"
+        assert verdict.fixable is False
+
+
+def test_assessable_false_is_never_read_as_clean(envelope: Envelope) -> None:
+    first = route(vision(assessable=False, primary_class="clean"), envelope)
+    assert first.route == "retake"
+    assert first.reason == "unassessable_retake"
+    second = route(
+        vision(assessable=False, primary_class="clean"), envelope, retake_count=1
+    )
+    assert second.route == "escalate"
+    assert second.reason == "unassessable_escalate"
+
+
+def test_low_confidence_retakes_once_then_escalates(envelope: Envelope) -> None:
+    first = route(
+        vision(primary_class="under_extrusion", confidence="low"), envelope
+    )
+    assert first.route == "retake"
+    assert first.reason == "low_confidence_retake"
+    second = route(
+        vision(primary_class="under_extrusion", confidence="low"),
+        envelope,
+        retake_count=1,
+    )
+    assert second.route == "escalate"
+    assert second.reason == "low_confidence_escalate"
+    assert second.fixable is False
+
+
+def test_a_failed_parse_is_not_clean(envelope: Envelope) -> None:
+    broken = VisionResult(
+        layer=20,
+        report={},
+        parse_ok=False,
+        parse_error="vision_report: primary_class: not one of the enums",
+        model="test",
+        prompt_hash="sha256:test",
+        latency_ms=1,
+        images_ref="state.captures[20]",
+    )
+    assert route(broken, envelope).reason == "parse_failed"
+    assert route(broken, envelope).route == "retake"
+    assert route(broken, envelope, retake_count=1).route == "escalate"
+
+
+def test_pending_rollback_blocks_a_clean_resume(envelope: Envelope) -> None:
+    verdict = route(vision(), envelope, pending_rollback=True)
+    assert verdict.route == "escalate"
+    assert verdict.reason == "pending_rollback_escalate"
+
+
+def test_tests_dict_reports_each_check(envelope: Envelope) -> None:
+    verdict = route(vision(primary_class="under_extrusion"), envelope)
+    assert verdict.tests == {
+        "parse_ok": True,
+        "assessable": True,
+        "confidence_ok": True,
+        "in_fixable_set": True,
+    }
+
+
+def test_verdict_carries_the_vision_reference(envelope: Envelope) -> None:
+    verdict = route(vision(), envelope)
+    assert verdict.vision_ref == "state.vision[20]"
+```
+
+
+## `tests/test_contracts.py`
+
+```python
+"""The schemas are the contracts. These tests stop them drifting."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from gbac import contracts
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def test_all_three_schemas_are_present_and_valid() -> None:
+    for name in (
+        contracts.VISION_REPORT,
+        contracts.FIX_PLAN,
+        contracts.VALIDATION_VERDICT,
+    ):
+        schema = contracts.load_schema(name)
+        assert schema["title"]
+
+
+def test_the_canned_vision_fixture_matches_the_schema() -> None:
+    fixture = load(ROOT / "fixtures" / "canned_vision.json")
+    contracts.validate(contracts.VISION_REPORT, fixture["default"])
+    for layer, report in fixture["by_layer"].items():
+        contracts.validate(contracts.VISION_REPORT, report)
+
+
+def test_the_canned_plan_fixture_matches_the_schema() -> None:
+    fixture = load(ROOT / "fixtures" / "canned_plan.json")
+    contracts.validate(contracts.FIX_PLAN, fixture["default"])
+    contracts.validate(contracts.FIX_PLAN, fixture["replan"])
+    for layer, reply in fixture["by_layer"].items():
+        contracts.validate(contracts.FIX_PLAN, reply)
+
+
+def test_a_plan_with_three_commands_breaks_the_contract() -> None:
+    reply = {
+        "decision": "plan",
+        "diagnosis": "too much",
+        "commands": ["M221 S105", "M220 S95", "M104 S210"],
+        "rationale": "no",
+        "needs_human": False,
+        "expected_effect": "no",
+    }
+    error = contracts.check(contracts.FIX_PLAN, reply)
+    assert error is not None
+    assert "commands" in error
+
+
+def test_a_plan_using_action_instead_of_commands_breaks_the_contract() -> None:
+    reply = {
+        "decision": "plan",
+        "diagnosis": "old field name",
+        "action": "M221 S105",
+        "rationale": "no",
+        "needs_human": False,
+        "expected_effect": "no",
+    }
+    assert contracts.check(contracts.FIX_PLAN, reply) is not None
+
+
+def test_a_dropped_class_breaks_the_vision_contract() -> None:
+    report = {
+        "assessable": True,
+        "primary_class": "stringing",
+        "also_visible": [],
+        "severity": "minor",
+        "confidence": "high",
+        "region": "center",
+        "location": "x",
+        "evidence": [],
+        "hypotheses": [],
+        "temporal": "new",
+        "image_limits": [],
+        "summary": "x",
+    }
+    error = contracts.check(contracts.VISION_REPORT, report)
+    assert error is not None
+    assert "primary_class" in error
+
+
+def test_a_vision_report_without_a_layer_field_is_fine_and_one_with_it_is_not() -> None:
+    report = {
+        "assessable": True,
+        "primary_class": "clean",
+        "also_visible": [],
+        "severity": "none",
+        "confidence": "high",
+        "region": "full",
+        "location": "x",
+        "evidence": [],
+        "hypotheses": [],
+        "temporal": "unknown",
+        "image_limits": [],
+        "summary": "x",
+    }
+    contracts.validate(contracts.VISION_REPORT, report)
+    assert contracts.check(contracts.VISION_REPORT, {**report, "layer": 20}) is not None
+
+
+def test_numeric_confidence_breaks_the_contract() -> None:
+    report = {
+        "assessable": True,
+        "primary_class": "clean",
+        "also_visible": [],
+        "severity": "none",
+        "confidence": 0.6,
+        "region": "full",
+        "location": "x",
+        "evidence": [],
+        "hypotheses": [],
+        "temporal": "unknown",
+        "image_limits": [],
+        "summary": "x",
+    }
+    assert contracts.check(contracts.VISION_REPORT, report) is not None
+```
+
+
+## `tests/test_supervisor.py`
+
+```python
+"""The supervisor's hard rules. None of these may ever soften."""
+
+from __future__ import annotations
+
+from gbac.gate import GateVerdict
+from gbac.supervisor import (
+    Decision,
+    HumanFlag,
+    decide_after_gate,
+    decide_after_validation,
+    decide_after_verify,
+)
+from gbac.validator import CommandCheck, ValidationVerdict
+from gbac.verifier import VerifyVerdict
+
+
+def gate(route: str, reason: str, defect: str | None = None) -> GateVerdict:
+    return GateVerdict(
+        layer=20,
+        route=route,
+        defect_class=defect,
+        severity="minor",
+        confidence="high",
+        region="center",
+        fixable=route == "plan",
+        tests={"parse_ok": True, "assessable": True, "confidence_ok": True},
+        reason=reason,
+        vision_ref="state.vision[20]",
+    )
+
+
+def verdict(allowed: bool, rule: str | None, replan: bool) -> ValidationVerdict:
+    check = CommandCheck(
+        index=0,
+        raw="M221 S105",
+        family="M221",
+        parsed_value=105,
+        allowed=allowed,
+        rule=rule or "flow_range",
+        reason="test",
+        resulting_value=105,
+    )
+    return ValidationVerdict(
+        plan_id="plan_1",
+        layer=20,
+        allowed=allowed,
+        commands=(check,),
+        failed_rule=None if allowed else rule,
+        failed_reason=None if allowed else "test",
+        replan_allowed=replan,
+    )
+
+
+def verify(kind: str) -> VerifyVerdict:
+    return VerifyVerdict(
+        plan_id="plan_1",
+        layer=25,
+        verdict=kind,
+        reason="test",
+        defect_class="under_extrusion",
+        region="center",
+        before_layer=20,
+        after_layer=25,
+        rollback=None,
+        tolerance_used="scripted",
+        attempt_outcome=kind,
+    )
+
+
+def test_a_safety_flag_always_means_a_human() -> None:
+    decision = decide_after_gate(gate("resume", "clean_resume"), safety_flags=["x"])
+    assert decision.next == "human"
+    assert decision.reason_code == "safety_flag"
+
+
+def test_a_pending_rollback_never_resumes() -> None:
+    decision = decide_after_gate(gate("resume", "clean_resume"), pending_rollback=True)
+    assert decision.next == "human"
+
+
+def test_a_second_fix_for_the_same_class_is_not_stacked() -> None:
+    decision = decide_after_gate(
+        gate("plan", "defect_fixable", "under_extrusion"),
+        active_fix={"defect_class": "under_extrusion", "fix_layer": 25},
+    )
+    assert decision.next == "human"
+    assert decision.reason_code == "retry_cap"
+
+
+def test_one_replan_then_a_human() -> None:
+    first = decide_after_validation(verdict(False, "flow_range", replan=True))
+    assert first.next == "planner"
+    assert first.reason_code == "plan_rejected_replan"
+    second = decide_after_validation(verdict(False, "flow_range", replan=False))
+    assert second.next == "human"
+    assert second.reason_code == "plan_rejected_escalate"
+
+
+def test_a_verified_fix_resumes() -> None:
+    decision = decide_after_verify(verify("better"), attempts_for_class=1)
+    assert decision.next == "resume"
+    assert decision.reason_code == "fix_verified_resume"
+
+
+def test_a_worse_fix_rolls_back_and_flags_a_human() -> None:
+    decision = decide_after_verify(verify("worse"), attempts_for_class=1)
+    assert decision.next == "human"
+    assert decision.reason_code == "fix_failed_rollback"
+
+
+def test_two_failures_of_the_same_fix_stop() -> None:
+    decision = decide_after_verify(verify("no_change"), attempts_for_class=2)
+    assert decision.next == "human"
+    assert decision.reason_code == "retry_cap"
+
+
+def test_an_unjudged_result_goes_to_a_human() -> None:
+    decision = decide_after_verify(verify("inconclusive"), attempts_for_class=1)
+    assert decision.next == "human"
+    assert decision.reason_code == "uncertain_escalate"
+
+
+def test_unknown_states_and_reasons_are_rejected() -> None:
+    import pytest
+
+    with pytest.raises(ValueError):
+        Decision(next="reboot", reason_code="clean_resume", reason="x")
+    with pytest.raises(ValueError):
+        Decision(next="resume", reason_code="because", reason="x")
+    with pytest.raises(ValueError):
+        HumanFlag(
+            layer=1,
+            images=(),
+            vision_observation="x",
+            reason="vibes",
+            printer_state={},
+        )
+```
+
+
+## `tests/test_pipeline.py`
+
+```python
+"""The loop, end to end, with canned JSON instead of a model.
+
+These are the tests that would have caught the bugs the design got wrong twice:
+a fix that never lands, a refused plan that gets sent anyway, and a resume after
+a failed fix.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from gbac.audit import AuditLog
+from gbac.capture import CaptureNode, DirectoryFrameSource
+from gbac.config import Job, RunConfig
+from gbac.envelope import Envelope
+from gbac.executor import Executor
+from gbac.moonraker import MoonrakerClient
+from gbac.mock_transport import MockTransport
+from gbac.pipeline import Pipeline
+from gbac.planner import CannedPlanner
+from gbac.validator import ValidatorState, validate_commands
+from gbac.verifier import ScriptedVerifier
+from gbac.vision import CannedVision
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def make_config(tmp_path: Path, frames_dir: Path, repo_root: Path, **over) -> RunConfig:
+    config = RunConfig(
+        mode="mock",
+        job=Job.load(repo_root / "configs" / "job.example.json"),
+        frames_dir=frames_dir,
+        runs_dir=tmp_path / "runs",
+        envelope_path=repo_root / "configs" / "envelope.json",
+        inspect_every_layers=5,
+        fix_delay_layers=5,
+    )
+    return replace(config, **over)
+
+
+def manual_pipeline(
+    config: RunConfig,
+    *,
+    run_id: str = "run_test",
+    verifier=None,
+    planner=None,
+    vision=None,
+) -> Pipeline:
+    """Build a pipeline over the mock transport, for modes that would need a printer."""
+    transport = MockTransport()
+    client = MoonrakerClient(transport)
+    capture = CaptureNode(
+        client,
+        DirectoryFrameSource(config.frames_dir),
+        runs_dir=config.runs_dir,
+        run_id=run_id,
+        mode=config.mode,
+        settle_ms=config.camera.settle_ms,
+        part_bounds_mm=config.job.part_bounds_mm,
+    )
+    fixtures = ROOT / "fixtures"
+    audit = AuditLog(
+        Path(config.runs_dir) / run_id / "audit.jsonl", run_id, config.mode
+    )
+    return Pipeline(
+        config,
+        client=client,
+        capture=capture,
+        vision=vision or CannedVision(fixtures / "canned_vision.json"),
+        planner=planner or CannedPlanner(fixtures / "canned_plan.json"),
+        verifier=verifier or ScriptedVerifier("better"),
+        audit=audit,
+        envelope=Envelope.load(config.envelope_path),
+        run_id=run_id,
+    )
+
+
+def test_the_loop_runs_end_to_end(tmp_path: Path, frames_dir: Path, repo_root: Path) -> None:
+    config = make_config(tmp_path, frames_dir, repo_root)
+    pipeline = manual_pipeline(config)
+    summary = pipeline.run(max_layer=30)
+
+    assert summary["layers_inspected"] == [5, 10, 15, 20, 25, 30]
+    assert summary["plans_proposed"] == 1
+    assert summary["plans_allowed"] == 1
+    assert summary["commands_sent"] == 1
+    assert summary["verifies"] == ["better"]
+    assert summary["human_flags"] == 0
+    assert pipeline.client.transport.scripts == ["M221 S105"]
+
+    events = [record["event"] for record in pipeline.audit.records()]
+    for expected in (
+        "layer_captured",
+        "vision_result",
+        "gate_verdict",
+        "plan_proposed",
+        "command_validated",
+        "command_sent",
+        "fix_verified",
+        "print_resumed",
+        "run_finished",
+    ):
+        assert expected in events, expected
+
+
+def test_the_readback_shows_the_fix_landed(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    config = make_config(tmp_path, frames_dir, repo_root)
+    pipeline = manual_pipeline(config)
+    pipeline.run(max_layer=20)
+    readback = pipeline.state["executions"][0].readback
+    assert readback["extrude_factor"] == pytest.approx(1.05)
+
+
+def test_an_out_of_envelope_plan_is_refused_and_a_human_is_flagged(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    bad_fixture = tmp_path / "bad_plan.json"
+    bad_fixture.write_text(
+        json.dumps(
+            {
+                "default": {
+                    "decision": "wait",
+                    "diagnosis": "nothing to do",
+                    "commands": [],
+                    "rationale": "clean",
+                    "needs_human": False,
+                    "expected_effect": "none",
+                },
+                "by_layer": {
+                    "20": {
+                        "decision": "plan",
+                        "diagnosis": "hotter",
+                        "commands": ["M104 S300"],
+                        "rationale": "raise the hotend a long way",
+                        "needs_human": False,
+                        "expected_effect": "more flow",
+                    }
+                },
+                "replan": {
+                    "decision": "plan",
+                    "diagnosis": "hotter again",
+                    "commands": ["M104 S300"],
+                    "rationale": "same mistake twice",
+                    "needs_human": False,
+                    "expected_effect": "more flow",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = make_config(tmp_path, frames_dir, repo_root)
+    pipeline = manual_pipeline(config, planner=CannedPlanner(bad_fixture))
+    summary = pipeline.run(max_layer=20)
+
+    assert summary["commands_sent"] == 0
+    assert summary["plans_refused"] == 2  # the plan and its one replan
+    assert summary["human_flags"] == 1
+    assert pipeline.client.transport.scripts == []
+    assert any(
+        decision.reason_code == "plan_rejected_escalate"
+        for decision in pipeline.state["decisions"]
+    )
+
+
+def test_a_worse_fix_is_rolled_back_and_flagged(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    config = make_config(tmp_path, frames_dir, repo_root)
+    pipeline = manual_pipeline(
+        config, verifier=ScriptedVerifier({(20, 25): "worse"})
+    )
+    summary = pipeline.run(max_layer=25)
+
+    assert summary["human_flags"] == 1
+    # the fix, then the inverse of the fix
+    assert pipeline.client.transport.scripts == ["M221 S105", "M221 S100"]
+    assert pipeline.state["pending_rollback"] is not None
+    assert any(
+        decision.reason_code == "fix_failed_rollback"
+        for decision in pipeline.state["decisions"]
+    )
+    events = [record["event"] for record in pipeline.audit.records()]
+    assert "fix_rolled_back" in events
+
+
+def test_a_second_failure_escalates_instead_of_retrying_again(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    config = make_config(tmp_path, frames_dir, repo_root)
+    pipeline = manual_pipeline(
+        config,
+        verifier=ScriptedVerifier({(20, 25): "no_change", (25, 30): "no_change"}),
+    )
+    summary = pipeline.run(max_layer=30)
+    assert summary["verifies"] == ["no_change"]
+    assert any(
+        decision.reason_code in ("retry_cap", "fix_failed_rollback")
+        for decision in pipeline.state["decisions"]
+    )
+
+
+def test_dryrun_sends_nothing_and_writes_the_proposal(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    config = make_config(tmp_path, frames_dir, repo_root, mode="dryrun")
+    pipeline = manual_pipeline(config, run_id="run_dry")
+    summary = pipeline.run(max_layer=20)
+
+    assert summary["commands_sent"] == 0
+    assert pipeline.client.transport.scripts == []
+    proposals = (tmp_path / "runs" / "run_dry" / "proposed.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert "M221 S105" in proposals
+    assert pipeline.state["executions"][0].withheld is True
+
+
+def test_the_executor_refuses_a_refused_verdict(
+    tmp_path: Path, frames_dir: Path, repo_root: Path, envelope: Envelope
+) -> None:
+    verdict = validate_commands(
+        plan_id="plan_x",
+        layer=20,
+        commands=["M104 S300"],
+        state=ValidatorState(hotend_target_c=205.0, z_offset_total_mm=0.0),
+        envelope=envelope,
+    )
+    assert verdict.allowed is False
+    executor = Executor(
+        MoonrakerClient(MockTransport()),
+        mode="mock",
+        runs_dir=tmp_path,
+        run_id="run_test",
+    )
+    with pytest.raises(ValueError):
+        executor.execute(verdict, 20)
+
+
+def test_a_missing_frame_stops_with_a_usable_message(
+    tmp_path: Path, repo_root: Path
+) -> None:
+    from gbac.capture import FrameMissing
+
+    empty = tmp_path / "empty_frames"
+    empty.mkdir()
+    config = make_config(tmp_path, empty, repo_root, mode="dryrun")
+    pipeline = manual_pipeline(config)
+    with pytest.raises(FrameMissing) as caught:
+        pipeline.run(max_layer=5)
+    assert "layer_0005.jpg" in str(caught.value)
+```
