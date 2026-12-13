@@ -171,6 +171,8 @@ class RunConfig:
         default_factory=lambda: dict(PROVISIONAL_VERIFY_TOLERANCE)
     )
     guard_threshold: dict[str, float | None] | float | None = None
+    poll_interval_s: float = 0.25
+    sync_timeout_s: float | None = None
     software_loop: bool = False
     history_path: Path | None = None
     vision_model: str = ""
@@ -190,6 +192,10 @@ class RunConfig:
             raise ConfigError(f"mode must be one of {MODES}, got {self.mode!r}")
         if self.inspect_every_layers < 1:
             raise ConfigError("inspect_every_layers must be at least 1")
+        if self.poll_interval_s <= 0:
+            raise ConfigError("poll_interval_s must be positive")
+        if self.sync_timeout_s is not None and self.sync_timeout_s <= 0:
+            raise ConfigError("sync_timeout_s must be positive")
 
     @property
     def withhold_writes(self) -> bool:
@@ -325,6 +331,14 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         gcode_path = None
     tolerance = _env_opt(dotenv, "VERIFY_TOLERANCE")
     guard_threshold_raw = _env_opt(dotenv, "GUARD_THRESHOLD")
+    poll_interval_s = _env_float(dotenv, "GBAC_POLL_INTERVAL_S", 0.25)
+    raw_sync_timeout = _env_opt(dotenv, "GBAC_SYNC_TIMEOUT_S")
+    if raw_sync_timeout is not None and raw_sync_timeout.lower() in ("none", "null"):
+        sync_timeout_s: float | None = None
+    elif raw_sync_timeout is not None:
+        sync_timeout_s = float(raw_sync_timeout)
+    else:
+        sync_timeout_s = None
     llm_base_url = _env_opt(dotenv, "LLM_BASE_URL")
     vision_model = _lookup(dotenv, "VISION_MODEL", "")
     planner_model = _lookup(dotenv, "PLANNER_MODEL", "qwen4-35b-a3b") or "qwen4-35b-a3b"
@@ -373,6 +387,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
             if guard_threshold_raw is not None
             else None
         ),
+        poll_interval_s=poll_interval_s,
+        sync_timeout_s=sync_timeout_s,
         history_path=_env_opt(dotenv, "HISTORY_FILE")
         and Path(str(_env_opt(dotenv, "HISTORY_FILE"))),
         vision_model=vision_model,

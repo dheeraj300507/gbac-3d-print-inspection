@@ -171,6 +171,13 @@ class Executor:
             ),
         )
 
+    def pause(self) -> bool:
+        """Pause the print. Withheld in dryrun; recorded in mock."""
+        if self.mode == "dryrun":
+            return False
+        self.client.pause()
+        return True
+
     def resume(self) -> bool:
         """Resume the print. Withheld in dryrun; recorded in mock."""
         if self.mode == "dryrun":

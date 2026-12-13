@@ -194,6 +194,20 @@ class MoonrakerClient:
     def info(self) -> dict[str, Any]:
         return self.transport.get("/printer/info")
 
+    def klippy_state(self) -> str:
+        return str(self.info().get("state", "unknown"))
+
+    def is_shutdown(self) -> tuple[bool, str | None]:
+        try:
+            info = self.info()
+        except MoonrakerError as exc:
+            return True, str(exc)
+        state = str(info.get("state", "unknown"))
+        if state in ("shutdown", "error"):
+            msg = info.get("state_message") or f"klippy is {state!r}"
+            return True, str(msg)
+        return False, None
+
     def assert_ready(self) -> dict[str, Any]:
         """Refuse to start unless klippy is ready. Abort on shutdown."""
         info = self.info()

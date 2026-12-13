@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .audit import AuditLog
 from .capture import (
@@ -40,7 +41,7 @@ from .guard import MeasurementGuard, ScriptedGuard
 from .history import RepairHistoryStore
 from .info import build_context
 from .llm import LLMError
-from .moonraker import HttpTransport, MoonrakerClient, PrinterState
+from .moonraker import HttpTransport, MoonrakerClient, MoonrakerError, PrinterState
 from .mock_transport import MockTransport
 from .planner import CannedPlanner, FixPlan, HttpPlanner
 from .supervisor import (
@@ -93,6 +94,8 @@ class Pipeline:
         run_id: str,
         history: RepairHistoryStore | None = None,
         guard: Any = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.client = client
@@ -111,6 +114,8 @@ class Pipeline:
         self.history = history or RepairHistoryStore(
             config.history_path or (Path(config.runs_dir) / "repair_history.db")
         )
+        self._sleep = sleep_fn
+        self._clock = clock_fn
         self.executor = Executor(
             client, mode=config.mode, runs_dir=config.runs_dir, run_id=run_id
         )
@@ -128,6 +133,8 @@ class Pipeline:
             "active_fix": None,
             "pending_rollback": None,
             "safety_flags": [],
+            "klipper_shutdown": False,
+            "halted_reason": None,
             "counters": {
                 "retries": {"vision": 0, "capture": 0, "planner": 0, "validator": 0},
                 "attempts": {},
@@ -135,6 +142,7 @@ class Pipeline:
             },
         }
         self._resumed_layers: set[int] = set()
+        self._shutdown_handled = False
 
     # -- wiring -------------------------------------------------------------
 
@@ -248,6 +256,16 @@ class Pipeline:
     # -- one cycle ----------------------------------------------------------
 
     def inspect(self, layer: int) -> dict[str, Any]:
+        if self.config.mode == "live":
+            state = self.client.state()
+            if state.state == "printing" and not state.is_paused:
+                paused = self.executor.pause()
+                self.audit.write(
+                    stage="supervisor",
+                    event="print_paused",
+                    payload={"reason": "layer_inspection", "sent": paused},
+                    layer=layer,
+                )
         bundle = self._capture(layer, attempt=1)
         vision = self._analyse_vision(bundle, layer)
         self._record_vision(vision)
@@ -336,16 +354,186 @@ class Pipeline:
             self._flag_human(layer, decision, vision, bundle)
         return {"layer": layer, "gate": gate.to_dict()}
 
-    def run(self, max_layer: int | None = None) -> dict[str, Any]:
-        total = self.config.job.total_layers
-        last = max_layer if max_layer is not None else total
-        layer = self.config.inspect_every_layers
-        while layer <= last:
-            self.inspect(layer)
-            layer += self.config.inspect_every_layers
+    def _finish_run(self) -> dict[str, Any]:
         summary = self.summary()
         self.audit.write(stage="supervisor", event="run_finished", payload=summary)
         return summary
+
+    def run(self, max_layer: int | None = None) -> dict[str, Any]:
+        total = self.config.job.total_layers
+        last = max_layer if max_layer is not None else total
+        if self.config.mode in ("mock", "software_loop"):
+            layer = self.config.inspect_every_layers
+            while layer <= last:
+                self.inspect(layer)
+                layer += self.config.inspect_every_layers
+            return self._finish_run()
+
+        # Step A: Wait for an active print before inspecting any layers.
+        wait_start = self._clock()
+        while True:
+            try:
+                state = self.client.state()
+            except MoonrakerError as exc:
+                is_sd, sd_msg = self.client.is_shutdown()
+                self._handle_shutdown(None, sd_msg or str(exc))
+                return self._finish_run()
+
+            if state.state in ("shutdown", "error"):
+                is_sd, sd_msg = self.client.is_shutdown()
+                if is_sd or state.state == "shutdown":
+                    self._handle_shutdown(None, sd_msg or f"klipper {state.state}")
+                else:
+                    reason = f"printer_state_{state.state}"
+                    self.state["halted_reason"] = reason
+                    self.audit.write(
+                        stage="supervisor",
+                        event="print_stopped",
+                        payload={"reason": reason},
+                    )
+                return self._finish_run()
+
+            if state.state in ("complete", "cancelled"):
+                if state.state == "cancelled":
+                    self.state["halted_reason"] = "print_cancelled"
+                    self.audit.write(
+                        stage="supervisor",
+                        event="print_stopped",
+                        payload={"reason": "print_cancelled"},
+                    )
+                return self._finish_run()
+
+            if state.state in ("printing", "paused"):
+                break
+
+            is_sd, sd_msg = self.client.is_shutdown()
+            if is_sd:
+                self._handle_shutdown(None, sd_msg or "klipper shutdown")
+                return self._finish_run()
+
+            if (
+                self.config.sync_timeout_s is not None
+                and (self._clock() - wait_start) >= self.config.sync_timeout_s
+            ):
+                reason = "sync_timeout_waiting_for_print"
+                self.state["safety_flags"].append(reason)
+                self.state["halted_reason"] = reason
+                self.audit.write(
+                    stage="supervisor",
+                    event="print_stopped",
+                    payload={"reason": reason},
+                )
+                return self._finish_run()
+
+            self._sleep(self.config.poll_interval_s)
+
+        # Step B: Wait for each target layer checkpoint.
+        step = self.config.inspect_every_layers
+        layer = step
+        while layer <= last:
+            wait_start = self._clock()
+            should_stop = False
+            while True:
+                try:
+                    state = self.client.state()
+                except MoonrakerError as exc:
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    self._handle_shutdown(layer, sd_msg or str(exc))
+                    should_stop = True
+                    break
+
+                if state.state in ("shutdown", "error"):
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    if is_sd or state.state == "shutdown":
+                        self._handle_shutdown(layer, sd_msg or f"klipper {state.state}")
+                    else:
+                        reason = f"printer_state_{state.state}"
+                        self.state["halted_reason"] = reason
+                        self.audit.write(
+                            stage="supervisor",
+                            event="print_stopped",
+                            payload={"reason": reason},
+                            layer=layer,
+                        )
+                    should_stop = True
+                    break
+
+                if state.state == "standby":
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    if is_sd:
+                        self._handle_shutdown(layer, sd_msg or "klipper shutdown")
+                    else:
+                        reason = "print_returned_to_standby"
+                        self.state["halted_reason"] = reason
+                        self.audit.write(
+                            stage="supervisor",
+                            event="print_stopped",
+                            payload={"reason": reason},
+                            layer=layer,
+                        )
+                    should_stop = True
+                    break
+
+                if state.state in ("complete", "cancelled"):
+                    if state.state == "cancelled":
+                        self.state["halted_reason"] = "print_cancelled"
+                        self.audit.write(
+                            stage="supervisor",
+                            event="print_stopped",
+                            payload={"reason": "print_cancelled"},
+                            layer=layer,
+                        )
+                    should_stop = True
+                    break
+
+                if (
+                    state.state in ("printing", "paused")
+                    and state.current_layer is not None
+                    and state.current_layer >= layer
+                ):
+                    break
+
+                is_sd, sd_msg = self.client.is_shutdown()
+                if is_sd:
+                    self._handle_shutdown(layer, sd_msg or "klipper shutdown")
+                    should_stop = True
+                    break
+
+                if (
+                    self.config.sync_timeout_s is not None
+                    and (self._clock() - wait_start) >= self.config.sync_timeout_s
+                ):
+                    reason = f"sync_timeout_at_layer_{layer}"
+                    self.state["safety_flags"].append(reason)
+                    self.state["halted_reason"] = reason
+                    self.audit.write(
+                        stage="supervisor",
+                        event="print_stopped",
+                        payload={"reason": reason},
+                        layer=layer,
+                    )
+                    should_stop = True
+                    break
+
+                self._sleep(self.config.poll_interval_s)
+
+            if should_stop:
+                break
+
+            try:
+                self.inspect(layer)
+            except MoonrakerError as exc:
+                self._handle_shutdown(layer, str(exc))
+                break
+
+            if self._shutdown_handled:
+                break
+
+            layer += step
+            if state.current_layer is not None and state.current_layer >= layer:
+                layer = ((state.current_layer // step) + 1) * step
+
+        return self._finish_run()
 
     # -- planning -----------------------------------------------------------
 
@@ -706,9 +894,64 @@ class Pipeline:
             model=decision.model,
         )
 
+    def _safe_state_dict(self) -> dict[str, Any]:
+        try:
+            return self.client.state().to_dict()
+        except MoonrakerError as exc:
+            return {"state": "shutdown", "error": str(exc)}
+
+    def _handle_shutdown(self, layer: int | None, reason: str) -> None:
+        if self._shutdown_handled:
+            return
+        self._shutdown_handled = True
+        self.state["klipper_shutdown"] = True
+        self.state["halted_reason"] = reason
+        flag_name = (
+            f"klipper_shutdown_at_layer_{layer}"
+            if layer is not None
+            else "klipper_shutdown"
+        )
+        self.state["safety_flags"].append(flag_name)
+        self.audit.write(
+            stage="supervisor",
+            event="print_stopped",
+            payload={"reason": reason, "klipper_shutdown": True},
+            layer=layer,
+        )
+        bundle = self.state["captures"].get(layer) if layer is not None else None
+        images: tuple[str, ...] = ()
+        if bundle is not None:
+            top = bundle.images.get("top", {})
+            if top.get("path"):
+                images = (str(top["path"]),)
+        vision = self.state["vision"].get(layer) if layer is not None else None
+        flag = HumanFlag(
+            layer=layer if layer is not None else 0,
+            images=images,
+            vision_observation=(
+                f"klipper shutdown: {reason}"
+                if not (vision and vision.summary)
+                else f"{vision.summary} (klipper shutdown: {reason})"
+            ),
+            reason="uncertain",
+            printer_state=self._safe_state_dict(),
+        )
+        self.state["human_flags"].append(flag)
+        self.audit.write(
+            stage="supervisor",
+            event="human_flagged",
+            payload=flag.to_dict(),
+            layer=layer,
+        )
+
     def _resume(self, layer: int, *, reason: str) -> None:
         if layer in self._resumed_layers:
             return
+        if self.config.mode == "live":
+            state = self.client.state()
+            if not state.is_paused:
+                self._resumed_layers.add(layer)
+                return
         sent = self.executor.resume()
         self._resumed_layers.add(layer)
         self.audit.write(
@@ -781,5 +1024,7 @@ class Pipeline:
             "verifies": [v.verdict for v in self.state["verifies"]],
             "human_flags": len(self.state["human_flags"]),
             "safety_flags": list(self.state["safety_flags"]),
+            "klipper_shutdown": bool(self.state.get("klipper_shutdown")),
+            "halted_reason": self.state.get("halted_reason"),
             "audit_path": str(self.audit.path),
         }

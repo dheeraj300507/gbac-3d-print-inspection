@@ -68,6 +68,13 @@ def manual_pipeline(
     audit = AuditLog(
         Path(config.runs_dir) / run_id / "audit.jsonl", run_id, config.mode
     )
+
+    def _advance_layer_on_sleep(_seconds: float) -> None:
+        info = transport.status["print_stats"]["info"]
+        cur = info.get("current_layer")
+        step = config.inspect_every_layers
+        info["current_layer"] = step if cur is None else int(cur) + step
+
     return Pipeline(
         config,
         client=client,
@@ -79,6 +86,7 @@ def manual_pipeline(
         audit=audit,
         envelope=Envelope.load(config.envelope_path),
         run_id=run_id,
+        sleep_fn=_advance_layer_on_sleep,
     )
 
 
