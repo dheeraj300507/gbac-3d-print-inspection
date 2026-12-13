@@ -13,6 +13,7 @@ import pytest
 
 from gbac import contracts
 from gbac.api import compute_accuracy, create_server
+from gbac.audit import AuditLog
 from gbac.ground_truth import (
     classify_flow_ratio,
     generate_ground_truth_for_run,
@@ -26,6 +27,47 @@ ROOT = Path(__file__).resolve().parents[1]
 DETECT_GCODE = ROOT / "fixtures" / "frames" / "00-neptune4pro-detect-under-extrude.gcode"
 CANNED_VISION = ROOT / "fixtures" / "canned_vision.json"
 REAL_RUN_DIR = ROOT / "runs" / "run_20261211T062604_0fc1bb"
+
+
+def _populate_sample_audit(run_dir: Path, run_id: str) -> None:
+    """Copy the local reference audit log if present, else synthesize one."""
+    source_audit = REAL_RUN_DIR / "audit.jsonl"
+    if source_audit.is_file():
+        shutil.copy2(source_audit, run_dir / "audit.jsonl")
+        return
+
+    canned = json.loads(CANNED_VISION.read_text(encoding="utf-8"))
+    # Mirror the reference run's inspected layers [5, 10, 15, 20]: layers 5/10 clean,
+    # layer 15 missed as clean (1/2 under_extrusion recall), layer 20 detected.
+    reports_by_layer = {
+        5: canned["by_layer"]["5"],
+        10: canned["by_layer"]["10"],
+        15: canned["default"],
+        20: canned["by_layer"]["20"],
+    }
+    audit = AuditLog(run_dir / "audit.jsonl", run_id, "mock")
+    for layer, report in reports_by_layer.items():
+        audit.write(
+            stage="capture",
+            event="layer_captured",
+            layer=layer,
+            payload={"run_id": run_id, "layer": layer, "mode": "mock"},
+        )
+        audit.write(
+            stage="vision",
+            event="vision_result",
+            layer=layer,
+            model="canned",
+            payload={
+                "layer": layer,
+                "model": "canned",
+                "source": "scripted",
+                "status": "ok",
+                "parse_ok": True,
+                "latency_ms": 120 + layer,
+                "report": report,
+            },
+        )
 
 
 def test_canned_vision_byte_identical_frames_have_identical_labels() -> None:
@@ -76,7 +118,7 @@ def test_generated_ground_truth_covers_every_inspected_layer_and_matches_flow(
 ) -> None:
     run_copy = tmp_path / "runs" / "run_sample"
     run_copy.mkdir(parents=True)
-    shutil.copy2(REAL_RUN_DIR / "audit.jsonl", run_copy / "audit.jsonl")
+    _populate_sample_audit(run_copy, run_copy.name)
 
     gt_path = run_copy / "ground_truth.json"
     gt = generate_ground_truth_for_run(run_copy, DETECT_GCODE, output_path=gt_path)
@@ -106,7 +148,7 @@ def test_accuracy_api_computes_real_metrics_with_ground_truth(tmp_path: Path) ->
     runs_dir = tmp_path / "runs"
     run_dir = runs_dir / REAL_RUN_DIR.name
     run_dir.mkdir(parents=True)
-    shutil.copy2(REAL_RUN_DIR / "audit.jsonl", run_dir / "audit.jsonl")
+    _populate_sample_audit(run_dir, REAL_RUN_DIR.name)
     generate_ground_truth_for_run(run_dir, DETECT_GCODE)
 
     direct = compute_accuracy(runs_dir)
