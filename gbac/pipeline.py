@@ -132,6 +132,7 @@ class Pipeline:
             "decisions": [],
             "human_flags": [],
             "active_fix": None,
+            "active_adjustments": {},
             "pending_rollback": None,
             "safety_flags": [],
             "capture_failures": [],
@@ -713,6 +714,7 @@ class Pipeline:
             )
             return
 
+        self._update_active_adjustments(result)
         self._record_decision(decision, layer)
         attempts = self.state["counters"]["attempts"]
         attempts[gate.defect_class or "unknown"] = (
@@ -847,6 +849,7 @@ class Pipeline:
                 result: ExecutionResult = self.executor.execute(rollback_verdict, layer)
                 self.state["executions"].append(result)
                 if result.all_ok:
+                    self._update_active_adjustments(result)
                     verdict = verdict.with_rollback(command, None)
                     self.audit.write(
                         stage="verifier",
@@ -1137,20 +1140,60 @@ class Pipeline:
             layer=layer,
         )
 
+    def _update_active_adjustments(self, result: ExecutionResult) -> None:
+        if result.withheld or not result.all_ok:
+            return
+        readback = result.readback
+        if not isinstance(readback, dict):
+            return
+        adj = dict(self.state.get("active_adjustments", {}))
+        if "extrude_factor" in readback and readback["extrude_factor"] is not None:
+            adj["extrude_factor"] = float(readback["extrude_factor"])
+        if "speed_factor" in readback and readback["speed_factor"] is not None:
+            adj["speed_factor"] = float(readback["speed_factor"])
+        if "z_offset_mm" in readback and readback["z_offset_mm"] is not None:
+            adj["z_offset_mm"] = float(readback["z_offset_mm"])
+        self.state["active_adjustments"] = adj
+
     def _resume(self, layer: int, *, reason: str) -> None:
         if layer in self._resumed_layers:
             return
+        if self.config.mode == "dryrun":
+            sent = self.executor.resume()
+            self._resumed_layers.add(layer)
+            self.audit.write(
+                stage="supervisor",
+                event="print_resumed",
+                payload={"reason": reason, "sent": sent},
+                layer=layer,
+            )
+            return
+
         try:
-            if self.config.mode == "live":
-                state = self.client.state()
-                if not state.is_paused:
-                    self._resumed_layers.add(layer)
-                    return
+            pre_state = self.client.state()
+            if self.config.mode == "live" and not pre_state.is_paused:
+                self._resumed_layers.add(layer)
+                return
+            if pre_state.is_paused:
+                target_ef = pre_state.extrude_factor
+                target_sf = pre_state.speed_factor
+                target_z = pre_state.z_offset_mm
+                self.state["active_adjustments"] = {
+                    "extrude_factor": target_ef,
+                    "speed_factor": target_sf,
+                    "z_offset_mm": target_z,
+                }
+            else:
+                adj = self.state.get("active_adjustments") or {}
+                target_ef = float(adj.get("extrude_factor", pre_state.extrude_factor))
+                target_sf = float(adj.get("speed_factor", pre_state.speed_factor))
+                target_z = float(adj.get("z_offset_mm", pre_state.z_offset_mm))
             sent = self.executor.resume()
         except MoonrakerError as exc:
             is_sd, sd_msg = self.client.is_shutdown()
             self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
             return
+
         self._resumed_layers.add(layer)
         self.audit.write(
             stage="supervisor",
@@ -1158,6 +1201,131 @@ class Pipeline:
             payload={"reason": reason, "sent": sent},
             layer=layer,
         )
+
+        if not sent:
+            return
+
+        try:
+            post_state = self.client.state()
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return
+
+        candidates: list[str] = []
+        z_excess = False
+        if abs(post_state.extrude_factor - target_ef) > 1e-4:
+            candidates.append(f"M221 S{int(round(target_ef * 100))}")
+        if abs(post_state.speed_factor - target_sf) > 1e-4:
+            candidates.append(f"M220 S{int(round(target_sf * 100))}")
+        if abs(post_state.z_offset_mm - target_z) > 1e-4:
+            z_delta = target_z - post_state.z_offset_mm
+            if abs(z_delta) <= self.envelope.z_per_step_mm + 1e-9:
+                z_val = round(target_z, 4)
+                if z_val == 0:
+                    z_val = 0.0
+                candidates.append(f"SET_GCODE_OFFSET Z={z_val:g}")
+            else:
+                z_excess = True
+
+        max_cmds = self.envelope.max_commands_per_cycle
+        excess_commands = len(candidates) > max_cmds
+        commands = tuple(candidates[:max_cmds])
+
+        if commands:
+            restore_plan = FixPlan(
+                plan_id=f"restore_{layer:04d}",
+                layer=layer,
+                decision="plan",
+                diagnosis="preserve active adjustment across Klipper RESUME",
+                commands=commands,
+                rationale=(
+                    "re-apply validator-approved adjustment overwritten by "
+                    "PAUSE_STATE restore"
+                ),
+                needs_human=False,
+                expected_effect="restore pre-resume printer factors",
+                fix_layer=layer,
+                model="code",
+            )
+            verdict = validate_plan(
+                restore_plan,
+                ValidatorState(
+                    hotend_target_c=post_state.hotend_target,
+                    z_offset_total_mm=post_state.z_offset_mm,
+                    extrude_factor=post_state.extrude_factor,
+                    speed_factor=post_state.speed_factor,
+                ),
+                self.envelope,
+                replans_used=0,
+                forbidden_commands=(),
+            )
+            self.state["validations"].append(verdict)
+            self.audit.write(
+                stage="validator",
+                event="command_validated" if verdict.allowed else "command_rejected",
+                payload=verdict.to_dict(),
+                layer=layer,
+                inputs_ref=restore_plan.plan_id,
+            )
+            res: ExecutionResult | None = None
+            if verdict.allowed:
+                res = self.executor.execute(verdict, layer)
+                self.state["executions"].append(res)
+                for event in res.audit_events:
+                    self.audit.write(
+                        stage="executor",
+                        event=event["event"],
+                        payload=event,
+                        layer=layer,
+                        inputs_ref=verdict.plan_id,
+                    )
+                if res.all_ok:
+                    self._update_active_adjustments(res)
+            if not verdict.allowed or res is None or not res.all_ok:
+                if res is not None and not res.all_ok:
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    if is_sd:
+                        self._handle_shutdown(
+                            layer, sd_msg or res.error or "klipper shutdown"
+                        )
+                        return
+                fail_reason = (
+                    verdict.failed_reason
+                    if not verdict.allowed
+                    else (res.error if res is not None else "restore failed")
+                )
+                self.state["safety_flags"].append(
+                    f"resume_restore_failed_at_layer_{layer}"
+                )
+                self._flag_human(
+                    layer,
+                    Decision(
+                        next="human",
+                        reason_code="safety_flag",
+                        reason=f"post-resume adjustment restore failed: {fail_reason}",
+                    ),
+                    self.state["vision"].get(layer),
+                    self.state["captures"].get(layer),
+                )
+
+        if excess_commands or z_excess:
+            self.state["safety_flags"].append(
+                f"resume_restore_incomplete_at_layer_{layer}"
+            )
+            self._flag_human(
+                layer,
+                Decision(
+                    next="human",
+                    reason_code="safety_flag",
+                    reason=(
+                        "post-resume adjustment restore exceeded single-cycle "
+                        "envelope bounds"
+                    ),
+                ),
+                self.state["vision"].get(layer),
+                self.state["captures"].get(layer),
+            )
 
     def _flag_human(
         self,
