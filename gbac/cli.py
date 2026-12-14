@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
+    pipeline: Pipeline | None = None
     try:
         pipeline = Pipeline.build(config, run_id=args.run_id)
         if config.mode not in ("mock", "software_loop"):
@@ -104,6 +105,12 @@ def main(argv: list[str] | None = None) -> int:
             pipeline.client.assert_objects()
         summary = pipeline.run(args.max_layer)
     except (ConfigError, MoonrakerError, FrameMissing) as exc:
+        if pipeline is not None and config.mode == "live":
+            try:
+                if pipeline.client.state().is_paused:
+                    pipeline.executor.resume()
+            except MoonrakerError:
+                pass
         print(f"stopped: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(summary, indent=2, default=str))

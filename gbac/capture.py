@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import requests
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from .moonraker import MoonrakerClient, PrinterState
 from .rasterizer import (
@@ -34,6 +35,10 @@ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 class FrameMissing(RuntimeError):
     """No frame for this layer, and no camera to take one."""
+
+
+class CorruptFrameError(FrameMissing):
+    """Frame bytes were empty, truncated, or not a decodable image."""
 
 
 @dataclass(frozen=True)
@@ -96,21 +101,43 @@ class DirectoryFrameSource:
 class HttpFrameSource:
     """mjpg-streamer snapshot: `http://<host>:8080/?action=snapshot`."""
 
-    def __init__(self, url: str, timeout_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        url: str,
+        timeout_s: float = 5.0,
+        *,
+        retries: int = 2,
+        retry_delay_s: float = 0.2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.url = url
         self.timeout_s = timeout_s
+        self.retries = retries
+        self.retry_delay_s = retry_delay_s
+        self._sleep = sleep_fn
 
     def describe(self) -> str:
         return "http"
 
     def frame(self, layer: int, attempt: int) -> bytes:
-        try:
-            response = requests.get(self.url, timeout=self.timeout_s)
-        except requests.RequestException as exc:
-            raise FrameMissing(f"snapshot failed at {self.url}: {exc}") from exc
-        if response.status_code >= 400:
-            raise FrameMissing(f"snapshot at {self.url} returned {response.status_code}")
-        return response.content
+        max_attempts = 1 + max(0, self.retries)
+        last_detail = "unknown error"
+        for idx in range(max_attempts):
+            try:
+                response = requests.get(self.url, timeout=self.timeout_s)
+                if response.status_code >= 400:
+                    last_detail = f"HTTP {response.status_code}"
+                elif not response.content:
+                    last_detail = "empty response body"
+                else:
+                    return response.content
+            except requests.RequestException as exc:
+                last_detail = str(exc)
+            if idx < max_attempts - 1 and self.retry_delay_s > 0:
+                self._sleep(self.retry_delay_s)
+        raise FrameMissing(
+            f"snapshot failed at {self.url} after {max_attempts} attempt(s): {last_detail}"
+        )
 
 
 class RasterFrameSource:
@@ -192,14 +219,17 @@ def _normalize_to_png_bytes(blob: bytes) -> bytes | None:
     """Return PNG bytes if `blob` is a valid PNG or decodable image, else None."""
     if not blob:
         return None
-    if blob.startswith(_PNG_MAGIC):
-        return blob
     try:
         with Image.open(io.BytesIO(blob)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(blob)) as img:
+            img.load()
+            if blob.startswith(_PNG_MAGIC) and img.format == "PNG":
+                return blob
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             return buf.getvalue()
-    except Exception:
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError):
         return None
 
 
@@ -230,6 +260,7 @@ class CaptureNode:
         mode: str,
         settle_ms: int = 500,
         part_bounds_mm: tuple[float, float, float, float] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self.client = client
         self.frame_source = frame_source
@@ -238,9 +269,12 @@ class CaptureNode:
         self.mode = mode
         self.settle_ms = settle_ms
         self.part_bounds_mm = part_bounds_mm
+        self._sleep = sleep_fn
 
     def capture(self, layer: int, attempt: int = 1) -> CaptureBundle:
         state: PrinterState = self.client.state()
+        if self.settle_ms > 0 and self.mode not in ("mock", "software_loop"):
+            self._sleep(self.settle_ms / 1000.0)
         raw_blob = self.frame_source.frame(layer, attempt)
         source_kind = self.frame_source.describe()
         png_bytes = (
@@ -248,6 +282,20 @@ class CaptureNode:
             if source_kind != "placeholder"
             else None
         )
+
+        if source_kind == "http" or (
+            self.mode in ("dryrun", "live")
+            and source_kind not in ("none", "placeholder")
+        ):
+            if source_kind == "http" and not raw_blob:
+                raise CorruptFrameError(
+                    f"empty frame from {source_kind} at layer {layer}"
+                )
+            if raw_blob and png_bytes is None:
+                raise CorruptFrameError(
+                    f"corrupt or non-image frame bytes ({len(raw_blob)} bytes) "
+                    f"from {source_kind} at layer {layer}"
+                )
 
         if png_bytes is not None:
             frames_dir = self.runs_dir / self.run_id / "frames"

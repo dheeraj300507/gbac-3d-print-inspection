@@ -28,6 +28,7 @@ from .capture import (
     CaptureBundle,
     CaptureNode,
     DirectoryFrameSource,
+    FrameMissing,
     HttpFrameSource,
     NoFrameSource,
     RasterFrameSource,
@@ -133,6 +134,7 @@ class Pipeline:
             "active_fix": None,
             "pending_rollback": None,
             "safety_flags": [],
+            "capture_failures": [],
             "klipper_shutdown": False,
             "halted_reason": None,
             "counters": {
@@ -266,42 +268,61 @@ class Pipeline:
                     payload={"reason": "layer_inspection", "sent": paused},
                     layer=layer,
                 )
-        bundle = self._capture(layer, attempt=1)
-        vision = self._analyse_vision(bundle, layer)
-        self._record_vision(vision)
-
-        gate = evaluate(
-            vision,
-            envelope=self.envelope,
-            retake_count=0,
-            pending_rollback=self.state["pending_rollback"] is not None,
-        )
-        if gate.route == "retake":
-            self.state["counters"]["retries"]["capture"] += 1
-            bundle = self._capture(layer, attempt=2)
+        capture_attempt = 1
+        try:
+            bundle = self._capture(layer, attempt=1)
             vision = self._analyse_vision(bundle, layer)
             self._record_vision(vision)
+
             gate = evaluate(
                 vision,
                 envelope=self.envelope,
-                retake_count=1,
+                retake_count=0,
                 pending_rollback=self.state["pending_rollback"] is not None,
             )
-        self.state["gates"][layer] = gate
-        self.audit.write(
-            stage="gate",
-            event="gate_verdict",
-            payload=gate.to_dict(),
-            layer=layer,
-            inputs_ref=gate.vision_ref,
-        )
+            if gate.route == "retake":
+                self.state["counters"]["retries"]["capture"] += 1
+                capture_attempt = 2
+                bundle = self._capture(layer, attempt=2)
+                vision = self._analyse_vision(bundle, layer)
+                self._record_vision(vision)
+                gate = evaluate(
+                    vision,
+                    envelope=self.envelope,
+                    retake_count=1,
+                    pending_rollback=self.state["pending_rollback"] is not None,
+                )
+            self.state["gates"][layer] = gate
+            self.audit.write(
+                stage="gate",
+                event="gate_verdict",
+                payload=gate.to_dict(),
+                layer=layer,
+                inputs_ref=gate.vision_ref,
+            )
 
-        if gate.reason == "clean_resume" and self.state["reference_capture"] is None:
-            self.state["reference_capture"] = bundle
+            if gate.reason == "clean_resume" and self.state["reference_capture"] is None:
+                self.state["reference_capture"] = bundle
 
-        # The frame is in hand, so the pause is over. Model calls run while the
-        # next layer prints.
-        self._resume(layer, reason="inspection frame captured")
+            # The frame is in hand, so the pause is over. Model calls run while the
+            # next layer prints.
+            self._resume(layer, reason="inspection frame captured")
+        except FrameMissing as exc:
+            return self._handle_capture_failure(
+                layer, exc, attempt=capture_attempt
+            )
+        finally:
+            if (
+                self.config.mode == "live"
+                and layer not in self._resumed_layers
+                and not self._shutdown_handled
+            ):
+                try:
+                    self._resume(
+                        layer, reason="watchdog resume after unexpected error"
+                    )
+                except MoonrakerError as exc:
+                    self._handle_shutdown(layer, str(exc))
 
         due = self._verify_if_due(layer, bundle)
         if due in ("resumed", "blocked"):
@@ -894,6 +915,84 @@ class Pipeline:
             model=decision.model,
         )
 
+    def _handle_capture_failure(
+        self, layer: int, exc: FrameMissing, *, attempt: int = 1
+    ) -> dict[str, Any]:
+        watchdog_resumed = False
+        try:
+            self._resume(layer, reason=f"camera watchdog resume: {exc}")
+            watchdog_resumed = True
+        except MoonrakerError as mr_exc:
+            self._handle_shutdown(layer, str(mr_exc))
+
+        safe_state = self._safe_state_dict()
+        frame_source = getattr(self.capture, "frame_source", None)
+        source_kind = (
+            frame_source.describe() if frame_source is not None else "unknown"
+        )
+        failed_bundle = CaptureBundle(
+            run_id=self.run_id,
+            layer=layer,
+            captured_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            mode=self.config.mode,
+            images={
+                "top": {
+                    "path": None,
+                    "sha256": None,
+                    "bytes": 0,
+                    "status": "failed",
+                    "source": source_kind,
+                    "error": str(exc),
+                },
+                "front": {
+                    "path": None,
+                    "sha256": None,
+                    "bytes": 0,
+                    "status": "not_configured",
+                },
+            },
+            state=safe_state,
+            capture_attempt=attempt,
+            head_parked_ack=None,
+            settle_ms=int(getattr(self.capture, "settle_ms", 0)),
+            top_bytes=b"",
+        )
+        self.state["captures"][layer] = failed_bundle
+        self.audit.write(
+            stage="capture",
+            event="layer_captured",
+            payload=failed_bundle.to_dict(),
+            layer=layer,
+        )
+        self.state["capture_failures"].append(
+            {
+                "layer": layer,
+                "error": str(exc),
+                "kind": type(exc).__name__,
+                "watchdog_resumed": watchdog_resumed,
+            }
+        )
+        flag = HumanFlag(
+            layer=layer,
+            images=(),
+            vision_observation=f"capture failed: {exc}",
+            reason="uncertain",
+            printer_state=safe_state,
+        )
+        self.state["human_flags"].append(flag)
+        self.audit.write(
+            stage="supervisor",
+            event="human_flagged",
+            payload=flag.to_dict(),
+            layer=layer,
+        )
+        return {
+            "layer": layer,
+            "capture_failed": True,
+            "error": str(exc),
+            "watchdog_resumed": watchdog_resumed,
+        }
+
     def _safe_state_dict(self) -> dict[str, Any]:
         try:
             return self.client.state().to_dict()
@@ -1024,6 +1123,7 @@ class Pipeline:
             "verifies": [v.verdict for v in self.state["verifies"]],
             "human_flags": len(self.state["human_flags"]),
             "safety_flags": list(self.state["safety_flags"]),
+            "capture_failures": list(self.state.get("capture_failures", [])),
             "klipper_shutdown": bool(self.state.get("klipper_shutdown")),
             "halted_reason": self.state.get("halted_reason"),
             "audit_path": str(self.audit.path),

@@ -233,7 +233,16 @@ def test_same_failed_action_twice_in_one_job_is_rejected_with_repeated_fix(
         tolerance_used=0.023405,
     )
 
-    cfg = make_config(tmp_path, frames_dir, repo_root, mode="dryrun")
+    import io
+    from PIL import Image
+
+    valid_frames = tmp_path / "valid_frames"
+    valid_frames.mkdir()
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(120, 120, 120)).save(buf, format="JPEG")
+    (valid_frames / "layer_0020.jpg").write_bytes(buf.getvalue())
+
+    cfg = make_config(tmp_path, valid_frames, repo_root, mode="dryrun")
     pipeline = manual_pipeline(
         cfg,
         run_id="run_repeat_job",

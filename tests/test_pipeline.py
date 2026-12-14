@@ -217,9 +217,20 @@ def test_a_second_failure_escalates_instead_of_retrying_again(
 
 
 def test_dryrun_sends_nothing_and_writes_the_proposal(
-    tmp_path: Path, frames_dir: Path, repo_root: Path
+    tmp_path: Path, repo_root: Path
 ) -> None:
-    config = make_config(tmp_path, frames_dir, repo_root, mode="dryrun")
+    import io
+    from PIL import Image
+
+    valid_frames = tmp_path / "valid_frames"
+    valid_frames.mkdir()
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(120, 120, 120)).save(buf, format="JPEG")
+    jpg_bytes = buf.getvalue()
+    for layer in (5, 10, 15, 20):
+        (valid_frames / f"layer_{layer:04d}.jpg").write_bytes(jpg_bytes)
+
+    config = make_config(tmp_path, valid_frames, repo_root, mode="dryrun")
     pipeline = manual_pipeline(config, run_id="run_dry")
     summary = pipeline.run(max_layer=20)
 
@@ -253,18 +264,24 @@ def test_the_executor_refuses_a_refused_verdict(
         executor.execute(verdict, 20)
 
 
-def test_a_missing_frame_stops_with_a_usable_message(
+def test_a_missing_frame_records_failure_and_keeps_usable_message(
     tmp_path: Path, repo_root: Path
 ) -> None:
     from gbac.capture import FrameMissing
 
     empty = tmp_path / "empty_frames"
     empty.mkdir()
+    with pytest.raises(FrameMissing) as caught:
+        DirectoryFrameSource(empty).frame(5, 1)
+    assert "layer_0005.jpg" in str(caught.value)
+
     config = make_config(tmp_path, empty, repo_root, mode="dryrun")
     pipeline = manual_pipeline(config)
-    with pytest.raises(FrameMissing) as caught:
-        pipeline.run(max_layer=5)
-    assert "layer_0005.jpg" in str(caught.value)
+    summary = pipeline.run(max_layer=5)
+    assert summary["layers_inspected"] == [5]
+    assert summary["human_flags"] == 1
+    assert len(summary["capture_failures"]) == 1
+    assert "layer_0005.jpg" in summary["capture_failures"][0]["error"]
 
 
 @pytest.mark.parametrize("mode", ["dryrun", "live"])
