@@ -162,19 +162,18 @@ class Pipeline:
             client = MoonrakerClient(
                 HttpTransport(config.endpoint.url, config.endpoint.timeout_s)
             )
+        frames_dir = Path(config.frames_dir)
         if config.camera.top_url:
             frame_source: Any = HttpFrameSource(config.camera.top_url)
         elif config.gcode_path is not None:
             raster = RasterFrameSource(config.gcode_path)
             frame_source = raster if raster.has_path_data else NoFrameSource()
-        elif any(Path(config.frames_dir).glob("*.png")) or any(
-            Path(config.frames_dir).glob("*.jpg")
+        elif frames_dir.exists() and (
+            any(frames_dir.glob("*.png")) or any(frames_dir.glob("*.jpg"))
         ):
             frame_source = DirectoryFrameSource(config.frames_dir)
-        elif config.mode == "mock":
-            frame_source = NoFrameSource()
         else:
-            frame_source = DirectoryFrameSource(config.frames_dir)
+            frame_source = NoFrameSource()
         capture = CaptureNode(
             client,
             frame_source,

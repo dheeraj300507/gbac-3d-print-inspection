@@ -26,6 +26,11 @@ from typing import Any, Mapping
 
 MODES = ("mock", "dryrun", "live", "software_loop")
 
+# Default snapshot endpoint exposed by the Docker Klipper simulator's webcamd.
+# Kept as an explicit constant rather than forced when CAMERA_TOP_URL is unset,
+# so offline dryrun/live runs and --gcode rasterizer runs are never shadowed.
+DEFAULT_SIMULATOR_CAMERA_URL = "http://127.0.0.1:8110/?action=snapshot"
+
 # PROVISIONAL per-region 3-step delta_roughness tolerance mapping from the 8x
 # raster flow sweep (80 px/mm supersampled, box-downsampled to 10 px/mm).
 # Invalidated by: real camera frames with real noise, or any change to
