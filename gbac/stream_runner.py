@@ -255,6 +255,7 @@ class StreamRunner:
 
         lines_sent = 0
         current_layer = 0
+        saw_gcode_in_layer = True
         self.captures = []
         self.abort_record = None
         self._suppress_until_layer = None
@@ -264,14 +265,20 @@ class StreamRunner:
                 for raw_line in handle:
                     line = raw_line.rstrip("\r\n")
                     is_layer = _is_layer_marker(line)
+                    is_new_layer = False
                     if is_layer:
-                        current_layer += 1
-                        if max_layer is not None and current_layer > max_layer:
-                            break
+                        if saw_gcode_in_layer:
+                            current_layer += 1
+                            saw_gcode_in_layer = False
+                            is_new_layer = True
+                            if max_layer is not None and current_layer > max_layer:
+                                break
+                    elif line.split(";", 1)[0].strip():
+                        saw_gcode_in_layer = True
                     self.client.gcode_script(line)
                     lines_sent += 1
                     if (
-                        is_layer
+                        is_new_layer
                         and callback is not None
                         and self._should_capture(current_layer)
                     ):

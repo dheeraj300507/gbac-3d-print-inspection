@@ -345,3 +345,41 @@ def test_pipeline_build_and_serial_run_wiring(
     assert summary["stream"]["layers_seen"] == 5
     assert [cap["layer"] for cap in summary["stream"]["captures"]] == [5]
     assert summary["layers_inspected"] == [5]
+
+
+def test_both_layer_marker_styles_capture_once_per_layer(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    gcode_path = tmp_path / "both_markers.gcode"
+    lines = ["G90", "M83"]
+    for layer in range(1, 6):
+        lines.append(";LAYER_CHANGE")
+        lines.append(f";LAYER:{layer - 1}")
+        lines.append(f"G1 X{10 * layer} Y{10 * layer} F3000")
+    gcode_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    fake = FakeMarlinSerial()
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=1,
+        inspect_every_layers=1,
+        fix_delay_layers=0,
+    )
+    seen_layers: list[int] = []
+
+    def on_capture(layer: int) -> dict[str, object]:
+        seen_layers.append(layer)
+        return {"layer": layer}
+
+    runner = StreamRunner(client, cfg, capture_callback=on_capture)
+    result = runner.stream(gcode_path)
+
+    assert seen_layers == [1, 2, 3, 4, 5]
+    assert result.layers_seen == 5
+    assert [c.layer for c in result.captures] == [1, 2, 3, 4, 5]
+    assert client.state().current_layer is None

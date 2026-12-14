@@ -10,3 +10,4 @@ runs/
 node_modules/
 dashboard/dist/
 fixtures/frames/*.jpg
+probe.txt

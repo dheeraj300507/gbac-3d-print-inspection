@@ -21,8 +21,6 @@ from typing import Any, Callable
 
 from .moonraker import MoonrakerError, PrinterState
 
-_LAYER_CHANGE_RE = re.compile(r"^;\s*LAYER_CHANGE\b", re.IGNORECASE)
-_CURA_LAYER_RE = re.compile(r"^;\s*LAYER:(\d+)\b", re.IGNORECASE)
 _M114_FIELD_RE = re.compile(r"\b([XYZE]):\s*([-+]?\d+(?:\.\d+)?)")
 _M105_HOTEND_RE = re.compile(r"\bT:\s*([-+]?\d+(?:\.\d+)?)\s*/\s*([-+]?\d+(?:\.\d+)?)")
 _M105_BED_RE = re.compile(r"\bB:\s*([-+]?\d+(?:\.\d+)?)\s*/\s*([-+]?\d+(?:\.\d+)?)")
@@ -209,25 +207,25 @@ class SerialPrinterClient:
                 baudrate=self.baudrate,
                 timeout=min(0.25, self.line_timeout_s),
             )
-            try:
-                import serial  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise MoonrakerError(
-                    "pyserial is required for GBAC_PRINTER=serial",
-                    kind="unreachable",
-                ) from exc
-            try:
-                return serial.Serial(
-                    port=self.port,
-                    baudrate=self.baudrate,
-                    timeout=min(0.25, self.line_timeout_s),
-                    write_timeout=self.timeout_s,
-                )
-            except Exception as exc:
-                raise MoonrakerError(
-                    f"failed to open serial port {self.port!r}: {exc}",
-                    kind="unreachable",
-                ) from exc
+        try:
+            import serial  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise MoonrakerError(
+                f"pyserial is required for GBAC_PRINTER=serial: {exc}",
+                kind="unreachable",
+            ) from exc
+        try:
+            return serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                timeout=min(0.25, self.line_timeout_s),
+                write_timeout=self.timeout_s,
+            )
+        except Exception as exc:
+            raise MoonrakerError(
+                f"failed to open serial port {self.port!r}: {exc}",
+                kind="unreachable",
+            ) from exc
 
     def _drain_boot_banner(self) -> None:
         if self.boot_drain_s <= 0 or self._port is None:
@@ -241,7 +239,7 @@ class SerialPrinterClient:
                 time.sleep(0.02)
 
     def open(self) -> None:
-        """Open the serial port and run startup verification: M85 S0, M221 S100, M114."""
+        """Open the serial port and run startup verification: M85 S0, M221 S100, G90, M221, M114."""
         with self._lock:
             if self._is_open:
                 return
@@ -252,6 +250,7 @@ class SerialPrinterClient:
                 # M85 S0 is sent ONLY here on session open.
                 self._send_line("M85 S0")
                 self._send_line("M221 S100")
+                self._send_line("G90")
                 try:
                     flow_reply = self._send_line("M221")
                     flow_pct = parse_m221(flow_reply)
@@ -389,7 +388,11 @@ class SerialPrinterClient:
             if not text:
                 continue
             self._last_reply = text
-            if "Error:" in text or text.lower().startswith("error:"):
+            if (
+                "Error:" in text
+                or text.lower().startswith("error:")
+                or text.lower().startswith("echo:unknown command")
+            ):
                 raise MoonrakerError(
                     f"printer error on {command!r}: {text}",
                     kind="http_error",
@@ -478,16 +481,11 @@ class SerialPrinterClient:
             )
 
     def gcode_script(self, script: str) -> str:
-        """Stream G-code one line at a time, counting layer-change comment markers."""
+        """Stream G-code one line at a time without counting layers."""
         with self._lock:
             self._ensure_open()
             last_reply = "ok"
             for raw_line in script.splitlines():
-                stripped = raw_line.strip()
-                if _LAYER_CHANGE_RE.match(stripped) or _CURA_LAYER_RE.match(stripped):
-                    self._current_layer = (
-                        1 if self._current_layer is None else self._current_layer + 1
-                    )
                 command = raw_line.split(";", 1)[0].strip()
                 if not command:
                     continue

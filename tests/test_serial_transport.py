@@ -235,7 +235,7 @@ def test_open_sequence_and_m85_only_on_open() -> None:
     fake = FakeMarlinSerial()
     client = SerialPrinterClient("COM8", serial_port=fake)
     client.open()
-    assert fake.written[:4] == ["M85 S0", "M221 S100", "M221", "M114"]
+    assert fake.written[:5] == ["M85 S0", "M221 S100", "G90", "M221", "M114"]
 
     client.gcode_script("G90\nG1 X10 Y20 F3000")
     client.state()
@@ -283,7 +283,7 @@ def test_normal_stream_and_layer_marker_tracking() -> None:
     assert "G1 X20 Y20 F3000" in fake.written
 
     st = client.state()
-    assert st.current_layer == 2
+    assert st.current_layer is None
     assert st.extrude_factor == pytest.approx(1.05)
 
 
@@ -302,11 +302,11 @@ def test_busy_lines_wait_until_ok() -> None:
 
 def test_resend_recovers_from_line_n() -> None:
     fake = FakeMarlinSerial()
-    # open() uses lines 1..4 (M85 S0, M221 S100, M221, M114).
-    # First gcode line "G1 X10 F3000" is line 5, second "G1 X20 F3000" is line 6.
+    # open() uses lines 1..5 (M85 S0, M221 S100, G90, M221, M114).
+    # First gcode line "G1 X10 F3000" is line 6, second "G1 X20 F3000" is line 7.
     def hook(_cmd: str, idx: int) -> list[bytes] | None:
         if idx == 1:
-            return [b"Resend: 5\n", b"ok\n"]
+            return [b"Resend: 6\n", b"ok\n"]
         return None
 
     fake.hooks["G1 X20 F3000"] = hook
@@ -503,3 +503,64 @@ def test_error_kinds_and_no_bare_timeout_or_serial_exception(
     env_cfg = from_env(env_file=None)
     assert env_cfg.first_capture_layer == 4
     assert env_cfg.park_coords == (10.0, 20.0, 30.0)
+
+
+def test_create_port_uses_pyserial_lazily_and_maps_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    calls: list[dict[str, object]] = []
+    fake_port = FakeMarlinSerial()
+    fake_port.open()
+
+    def fake_serial_ctor(**kwargs: object) -> FakeMarlinSerial:
+        calls.append(kwargs)
+        return fake_port
+
+    fake_serial_mod = types.SimpleNamespace(Serial=fake_serial_ctor)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    client = SerialPrinterClient("COM8", baudrate=250000, timeout_s=5.0, line_timeout_s=10.0)
+    returned = client._create_port()
+    assert returned is fake_port
+    assert calls == [
+        {
+            "port": "COM8",
+            "baudrate": 250000,
+            "timeout": 0.25,
+            "write_timeout": 5.0,
+        }
+    ]
+
+    def failing_serial_ctor(**_kwargs: object) -> object:
+        raise OSError("could not open port 'COM8': Access is denied.")
+
+    monkeypatch.setitem(
+        sys.modules, "serial", types.SimpleNamespace(Serial=failing_serial_ctor)
+    )
+    with pytest.raises(MoonrakerError) as exc_info:
+        client._create_port()
+    assert exc_info.value.kind == "unreachable"
+    assert "Access is denied." in str(exc_info.value)
+
+    monkeypatch.setitem(sys.modules, "serial", None)
+    with pytest.raises(MoonrakerError) as import_exc:
+        client._create_port()
+    assert import_exc.value.kind == "unreachable"
+
+
+def test_unknown_command_raises_http_error() -> None:
+    fake = FakeMarlinSerial()
+    fake.hooks["M420"] = lambda _cmd, _idx: [
+        b'echo:Unknown command: "M420"\n',
+        b"ok\n",
+    ]
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+    with pytest.raises(MoonrakerError) as exc_info:
+        client.gcode_script("M420 V")
+    assert exc_info.value.kind == "http_error"
+    assert "echo:Unknown command" in str(exc_info.value)
+    assert "M420" in str(exc_info.value)
