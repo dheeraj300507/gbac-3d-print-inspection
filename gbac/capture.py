@@ -20,7 +20,8 @@ from typing import Any, Protocol
 import requests
 from PIL import Image
 
-from .moonraker import MoonrakerClient, PrinterState
+from .moonraker import PrinterState
+from .printer_client import PrinterClient
 from .rasterizer import (
     BBOX_MARGIN_MM,
     NOZZLE_WIDTH_MM,
@@ -222,7 +223,7 @@ def _head_clear_of_part(
 class CaptureNode:
     def __init__(
         self,
-        client: MoonrakerClient,
+        client: PrinterClient,
         frame_source: FrameSource,
         *,
         runs_dir: str | Path,

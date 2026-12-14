@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 MODES = ("mock", "dryrun", "live", "software_loop")
+PRINTERS = ("moonraker", "serial", "mock")
 
 # PROVISIONAL per-region 3-step delta_roughness tolerance mapping from the 8x
 # raster flow sweep (80 px/mm supersampled, box-downsampled to 10 px/mm).
@@ -155,6 +156,13 @@ class ModelConfig:
 @dataclass(frozen=True)
 class RunConfig:
     mode: str = "mock"
+    printer: str | None = None
+    serial_port: str | None = None
+    serial_baud: int = 250000
+    first_capture_layer: int = 3
+    park_x: float | None = None
+    park_y: float | None = None
+    park_z: float | None = None
     endpoint: Endpoint = field(default_factory=Endpoint)
     camera: CameraConfig = field(default_factory=CameraConfig)
     job: Job = field(
@@ -194,8 +202,33 @@ class RunConfig:
     def __post_init__(self) -> None:
         if self.mode not in MODES:
             raise ConfigError(f"mode must be one of {MODES}, got {self.mode!r}")
+        if self.printer is not None and self.printer not in PRINTERS:
+            raise ConfigError(
+                f"printer must be one of {PRINTERS}, got {self.printer!r}"
+            )
+        if self.serial_baud <= 0:
+            raise ConfigError("serial_baud must be positive")
+        if self.first_capture_layer < 1:
+            raise ConfigError("first_capture_layer must be at least 1")
         if self.inspect_every_layers < 1:
             raise ConfigError("inspect_every_layers must be at least 1")
+
+    @property
+    def park_coords(self) -> tuple[float, float, float] | None:
+        if (
+            self.park_x is not None
+            and self.park_y is not None
+            and self.park_z is not None
+        ):
+            return (self.park_x, self.park_y, self.park_z)
+        return None
+
+    @property
+    def resolved_printer(self) -> str:
+        """Selected printer backend, defaulting to today's mode-based behaviour."""
+        if self.printer is not None:
+            return self.printer
+        return "mock" if self.mode in ("mock", "software_loop") else "moonraker"
 
     @property
     def withhold_writes(self) -> bool:
@@ -326,6 +359,16 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
     job_path = _env_path(dotenv, "JOB_FILE", "configs/job.example.json")
     job = Job.load(job_path) if job_path.exists() else RunConfig().job
     mode = _lookup(dotenv, "GBAC_MODE", "mock") or "mock"
+    printer = _env_opt(dotenv, "GBAC_PRINTER")
+    serial_port = _env_opt(dotenv, "GBAC_SERIAL_PORT")
+    serial_baud = _env_int(dotenv, "GBAC_SERIAL_BAUD", 250000)
+    first_capture_layer = _env_int(dotenv, "GBAC_FIRST_CAPTURE_LAYER", 3)
+    park_x_raw = _env_opt(dotenv, "GBAC_PARK_X")
+    park_y_raw = _env_opt(dotenv, "GBAC_PARK_Y")
+    park_z_raw = _env_opt(dotenv, "GBAC_PARK_Z")
+    park_x = float(park_x_raw) if park_x_raw is not None else None
+    park_y = float(park_y_raw) if park_y_raw is not None else None
+    park_z = float(park_z_raw) if park_z_raw is not None else None
     raw_gcode = _lookup(dotenv, "GCODE_FILE")
     if "GCODE_FILE" in os.environ or "GCODE_FILE" in dotenv:
         if not raw_gcode or raw_gcode.lower() in ("none", "null"):
@@ -360,6 +403,13 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
     )
     return RunConfig(
         mode=mode,
+        printer=printer,
+        serial_port=serial_port,
+        serial_baud=serial_baud,
+        first_capture_layer=first_capture_layer,
+        park_x=park_x,
+        park_y=park_y,
+        park_z=park_z,
         endpoint=Endpoint(
             url=_lookup(dotenv, "MOONRAKER_URL", "http://127.0.0.1:7125")
             or "http://127.0.0.1:7125",

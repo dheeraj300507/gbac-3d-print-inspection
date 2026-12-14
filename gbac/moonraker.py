@@ -124,15 +124,15 @@ class PrinterState:
     state: str
     current_layer: int | None
     total_layer: int | None
-    print_duration: float
-    filament_used: float
+    print_duration: float | None
+    filament_used: float | None
     is_paused: bool
     position: tuple[float, float, float]
     print_time: float | None
-    homed_axes: str
+    homed_axes: str | None
     extrude_factor: float
     speed_factor: float
-    z_offset_mm: float
+    z_offset_mm: float | None
     hotend_temperature: float
     hotend_target: float
     bed_temperature: float
@@ -140,7 +140,7 @@ class PrinterState:
     fan_speed: float | None
     idle_state: str | None
     idle_timeout: float | None
-    sd_active: bool
+    sd_active: bool | None
     sd_progress: float | None
 
     @classmethod

@@ -70,7 +70,7 @@ class ValidatorState:
     """The live values the envelope is measured against."""
 
     hotend_target_c: float
-    z_offset_total_mm: float
+    z_offset_total_mm: float | None
     extrude_factor: float = 1.0
     speed_factor: float = 1.0
 
@@ -347,6 +347,14 @@ def check_command(
             "Z_ADJUST=<relative>",
         )
     current_total = state.z_offset_total_mm
+    if current_total is None:
+        return _fail(
+            index,
+            raw_text,
+            family,
+            "z_offset_step",
+            "current Z offset is unknown on this printer backend",
+        )
     if has_absolute:
         new_total = params["Z"]
         step = new_total - current_total

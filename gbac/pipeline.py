@@ -43,6 +43,9 @@ from .llm import LLMError
 from .moonraker import HttpTransport, MoonrakerClient, MoonrakerError, PrinterState
 from .mock_transport import MockTransport
 from .planner import CannedPlanner, FixPlan, HttpPlanner
+from .printer_client import PrinterClient
+from .serial_transport import SerialPrinterClient
+from .stream_runner import StreamRunner
 from .supervisor import (
     Decision,
     HumanFlag,
@@ -104,7 +107,7 @@ class Pipeline:
         self,
         config: RunConfig,
         *,
-        client: MoonrakerClient,
+        client: PrinterClient,
         capture: CaptureNode,
         vision: Any,
         planner: Any,
@@ -159,12 +162,22 @@ class Pipeline:
         self._flagged_transport_errors: set[int] = set()
 
     def preflight(self) -> None:
-        """Run Moonraker preflight checks and emit human_flagged on transport failure."""
+        """Run printer preflight checks and emit human_flagged on transport failure."""
         if self.config.mode in ("mock", "software_loop"):
             return
         try:
-            self.client.assert_ready()
-            self.client.assert_objects()
+            if hasattr(self.client, "assert_ready") and hasattr(
+                self.client, "assert_objects"
+            ):
+                self.client.assert_ready()
+                self.client.assert_objects()
+            else:
+                if hasattr(self.client, "open"):
+                    self.client.open()
+                if hasattr(self.client, "keepalive"):
+                    self.client.keepalive()
+                else:
+                    self.client.info()
         except MoonrakerError as exc:
             self._flag_transport_failure(exc, layer=0, stage="capture")
             raise
@@ -201,8 +214,23 @@ class Pipeline:
             raise ConfigError(
                 "software_loop mode requires explicit software_loop=True (--software-loop)"
             )
-        if config.mode in ("mock", "software_loop"):
+        printer_backend = config.resolved_printer
+        client: PrinterClient
+        if printer_backend == "mock":
             client = MoonrakerClient(MockTransport())
+        elif printer_backend == "serial":
+            if not config.serial_port:
+                raise ConfigError(
+                    "serial printer backend requires GBAC_SERIAL_PORT (serial_port)"
+                )
+            client = SerialPrinterClient(
+                port=config.serial_port,
+                baudrate=config.serial_baud,
+                timeout_s=config.endpoint.timeout_s,
+                park_x=config.park_x,
+                park_y=config.park_y,
+                park_z=config.park_z,
+            )
         else:
             client = MoonrakerClient(
                 HttpTransport(config.endpoint.url, config.endpoint.timeout_s)
@@ -428,6 +456,8 @@ class Pipeline:
         return {"layer": layer, "gate": gate.to_dict()}
 
     def run(self, max_layer: int | None = None) -> dict[str, Any]:
+        if self.config.resolved_printer == "serial":
+            return self._run_serial(max_layer=max_layer)
         total = self.config.job.total_layers
         last = max_layer if max_layer is not None else total
         layer = self.config.inspect_every_layers
@@ -435,6 +465,35 @@ class Pipeline:
             self.inspect(layer)
             layer += self.config.inspect_every_layers
         summary = self.summary()
+        self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        return summary
+
+    def _run_serial(self, *, max_layer: int | None = None) -> dict[str, Any]:
+        if self.config.gcode_path is None:
+            raise ConfigError("serial backend requires GCODE_FILE (config.gcode_path)")
+        runner = StreamRunner(self.client, self.config)
+
+        def _on_capture_window(layer: int) -> dict[str, Any]:
+            before_execs = len(self.state["executions"])
+            inspect_result = self.inspect(layer)
+            new_execs = self.state["executions"][before_execs:]
+            dispatched = any(
+                not getattr(ex, "withheld", True) and getattr(ex, "all_ok", False)
+                for ex in new_execs
+            )
+            return {
+                "inspect": inspect_result,
+                "correction_dispatched": dispatched,
+            }
+
+        stream_result = runner.stream(
+            self.config.gcode_path,
+            capture_callback=_on_capture_window,
+            max_layer=max_layer,
+        )
+        self.state["stream"] = stream_result.to_dict()
+        summary = self.summary()
+        summary["stream"] = stream_result.to_dict()
         self.audit.write(stage="supervisor", event="run_finished", payload=summary)
         return summary
 
@@ -735,7 +794,13 @@ class Pipeline:
             "gcode_move": {
                 "extrude_factor": snapshot.get("extrude_factor", 1.0),
                 "speed_factor": snapshot.get("speed_factor", 1.0),
-                "homing_origin": [0.0, 0.0, snapshot.get("z_offset_mm", 0.0)],
+                "homing_origin": [
+                    0.0,
+                    0.0,
+                    snapshot["z_offset_mm"]
+                    if snapshot.get("z_offset_mm") is not None
+                    else 0.0,
+                ],
             },
             "extruder": {
                 "temperature": snapshot.get("hotend_temperature", 0.0),
@@ -917,7 +982,15 @@ class Pipeline:
             "run_source": run_source,
             "software_loop": self.config.mode == "software_loop" and bool(self.config.software_loop),
             "no_printer": self.config.mode in ("mock", "software_loop"),
-            "transport": "mock" if self.config.mode in ("mock", "software_loop") else "http",
+            "transport": (
+                "serial"
+                if self.config.resolved_printer == "serial"
+                else (
+                    "mock"
+                    if self.config.mode in ("mock", "software_loop")
+                    else "http"
+                )
+            ),
             "vision_source": getattr(self.vision, "source", None),
             "vision_model": getattr(self.vision, "model", None),
             "planner_source": getattr(

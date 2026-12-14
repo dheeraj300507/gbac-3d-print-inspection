@@ -19,7 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .moonraker import MoonrakerClient, MoonrakerError, PrinterState
+from .moonraker import MoonrakerError, PrinterState
+from .printer_client import PrinterClient
 from .validator import ValidationVerdict, parse_command
 
 
@@ -68,6 +69,8 @@ def inverse_command(command: str, before: PrinterState) -> str | None:
     if family == "M104":
         return f"M104 S{int(round(before.hotend_target))}"
     if family == "SET_GCODE_OFFSET":
+        if before.z_offset_mm is None:
+            return None
         return f"SET_GCODE_OFFSET Z={before.z_offset_mm:g}"
     return None
 
@@ -75,7 +78,7 @@ def inverse_command(command: str, before: PrinterState) -> str | None:
 class Executor:
     def __init__(
         self,
-        client: MoonrakerClient,
+        client: PrinterClient,
         *,
         mode: str,
         runs_dir: str | Path,
