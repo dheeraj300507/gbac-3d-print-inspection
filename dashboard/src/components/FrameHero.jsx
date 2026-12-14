@@ -318,7 +318,7 @@ export function FrameHero({
                               const effPSrc =
                                 layerData.plan?.source ??
                                 plannerSource ??
-                                (layerData.plan?.model === "canned" ? "scripted" : null);
+                                null;
                               const effPMod = layerData.plan?.model ?? plannerModel;
                               const isRemotePlanner = effPSrc === "remote";
                               return (
@@ -330,8 +330,12 @@ export function FrameHero({
                                       : "border-[var(--hairline-strong)] text-[var(--text-secondary)]"
                                   )}
                                 >
-                                  PLANNER: {effPSrc ? effPSrc.toUpperCase() : "NOT_RECORDED"}
-                                  {effPMod ? ` (${effPMod})` : ""}
+                                  PLANNER:{" "}
+                                  {isRemotePlanner
+                                    ? `REAL (${effPMod ?? "remote"})`
+                                    : effPSrc
+                                      ? `CANNED (${effPMod ?? effPSrc})`
+                                      : "NOT_RECORDED"}
                                 </span>
                               );
                             })()}

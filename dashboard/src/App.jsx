@@ -235,6 +235,51 @@ export default function App() {
       : null;
 
   const runsList = snapshot?.runs ?? [];
+  const runtime = run?.runtime ?? snapshot?.runtime ?? null;
+  const activeMode = run?.mode ?? runtime?.mode ?? null;
+  const isMockTransport =
+    (run?.transport ?? runtime?.transport) === "mock" ||
+    Boolean(run?.no_printer) ||
+    activeMode === "mock" ||
+    activeMode === "software_loop";
+  const effectiveGuardThreshold =
+    run?.guard_threshold !== undefined && run?.guard_threshold !== null
+      ? run.guard_threshold
+      : runtime?.guard_threshold !== undefined
+        ? runtime.guard_threshold
+        : null;
+  const effectiveGuardSource =
+    activeLayer?.guard?.reason === "scripted_mock_guard"
+      ? "scripted_mock_guard"
+      : run?.guard_source ?? (activeMode === "mock" ? "scripted_mock_guard" : null);
+  const formatGuardThreshold = (val, region) => {
+    if (val === null || val === undefined) return null;
+    if (typeof val === "number") return val.toFixed(6);
+    if (typeof val === "object") {
+      const regionVal = region && val[region] !== undefined ? val[region] : null;
+      if (typeof regionVal === "number") {
+        return `${regionVal.toFixed(6)} (${region})`;
+      }
+      return JSON.stringify(val);
+    }
+    return String(val);
+  };
+  const isRemotePlannerRun =
+    run?.planner_source === "remote" ||
+    plan?.source === "remote";
+  const plannerStatusLabel = run
+    ? isRemotePlannerRun
+      ? `PLANNER: REAL MODEL (${plan?.model ?? run.planner_model ?? "remote"})`
+      : run.planner_source
+        ? `PLANNER: CANNED (${plan?.model ?? run.planner_model ?? run.planner_source} · NOT A REAL MODEL)`
+        : runtime?.planner_url_configured
+          ? `PLANNER URL CONFIGURED (${runtime.planner_model ?? "remote"}) · NO PLAN RECORDED IN RUN`
+          : "PLANNER: CANNED (NO PLANNER URL CONFIGURED)"
+    : runtime
+      ? runtime.planner_url_configured
+        ? `PLANNER: REAL MODEL (${runtime.planner_model ?? "remote"})`
+        : "PLANNER: CANNED (NO PLANNER URL CONFIGURED)"
+      : "PLANNER: NOT RECORDED";
 
   return (
     <div className="min-h-screen bg-[var(--bg-base)] text-[var(--text-primary)]">
@@ -245,13 +290,27 @@ export default function App() {
             <h1 className="font-structure text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
               GBAC Closed-Loop Workstation
             </h1>
-            <span className="font-mono-duty border border-[var(--hairline-strong)] bg-[var(--bg-raised)] px-2 py-0.5 text-[10px] tracking-[0.06em] text-[var(--text-secondary)] uppercase">
+            <span className="font-mono-duty border border-[var(--hairline-strong)] bg-[var(--bg-raised)] px-2 py-0.5 text-[11px] font-semibold tracking-[0.06em] text-[var(--text-primary)] uppercase">
               {snapshot?.isSynthetic
-                ? "Synthetic Data Preview · Not A Recorded Print"
-                : run
-                  ? `Frames: ${run.frames_recorded ? "Recorded" : "Not recorded"} · ${run.mode ?? "Not recorded"}`
-                  : "No run loaded"}
+                ? "SYNTHETIC PREVIEW · NOT RECORDED"
+                : `MODE: ${activeMode ? activeMode.toUpperCase() : "NOT RECORDED"}`}
             </span>
+            <span
+              className={cn(
+                "font-mono-duty border bg-[var(--bg-raised)] px-2 py-0.5 text-[11px] font-semibold tracking-[0.05em] uppercase",
+                isRemotePlannerRun || (!run && runtime?.planner_url_configured)
+                  ? "border-[var(--verdict-better)] text-[var(--verdict-better)]"
+                  : "border-[var(--hairline-strong)] text-[var(--text-secondary)]"
+              )}
+            >
+              {plannerStatusLabel}
+            </span>
+            {run && (
+              <span className="font-mono-duty border border-[var(--hairline)] bg-[var(--bg-raised)] px-2 py-0.5 text-[10px] tracking-[0.06em] text-[var(--text-secondary)] uppercase">
+                Frames: {run.frames_recorded ? "Recorded" : "Not recorded"}
+                {run.run_source ? ` · Source: ${String(run.run_source).toUpperCase()}` : ""}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-4 text-[12px]">
@@ -275,6 +334,35 @@ export default function App() {
               <span className="font-mono-duty text-[var(--text-primary)]">
                 {run?.final_outcome ?? "Not recorded"}
               </span>
+            </span>
+          </div>
+        </div>
+
+        {/* Demo & Safety Provenance Banner (visible in UI, backed by configs/envelope.json & backend state) */}
+        <div className="border-t border-[var(--hairline)] bg-[var(--bg-raised)]">
+          <div className="mx-auto flex max-w-[1440px] flex-wrap items-center gap-x-6 gap-y-1.5 px-4 py-2 text-[11px] text-[var(--text-secondary)] xl:px-6">
+            <span>
+              <strong className="font-mono-duty text-[var(--text-primary)] uppercase">
+                Envelope:
+              </strong>{" "}
+              configs/envelope.json is an unapproved proposal pending the lab technician (
+              {runtime?.envelope_status ??
+                "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off."}
+              ).
+            </span>
+            <span>
+              <strong className="font-mono-duty text-[var(--text-primary)] uppercase">
+                Verifier Tolerances:
+              </strong>{" "}
+              Verifier tolerances are synthetic (derived from 8x raster flow sweep / scripted oracle, not camera frames).
+            </span>
+            <span>
+              <strong className="font-mono-duty text-[var(--text-primary)] uppercase">
+                Transport:
+              </strong>{" "}
+              {(run?.transport ?? runtime?.transport ?? (activeMode === "live" || activeMode === "dryrun" ? "http" : "mock")) === "mock"
+                ? "In-process mock (MockTransport) — not a printer simulator and not a source of printer measurements."
+                : "HTTP Moonraker transport (HttpTransport)."}
             </span>
           </div>
         </div>
@@ -393,7 +481,17 @@ export default function App() {
                 <ChapterHeading
                   number="01"
                   title="VISION SAW"
-                  rightMeta={`L${String(activeLayer.layer).padStart(2, "0")}`}
+                  rightMeta={`L${String(activeLayer.layer).padStart(2, "0")} · ${
+                    effectiveGuardSource === "scripted_mock_guard"
+                      ? `guard: not applied - scripted mock guard${
+                          effectiveGuardThreshold !== null
+                            ? ` (config: ${formatGuardThreshold(effectiveGuardThreshold, vision?.region)})`
+                            : ""
+                        }`
+                      : effectiveGuardThreshold !== null
+                        ? `guard threshold: ${formatGuardThreshold(effectiveGuardThreshold, vision?.region)}`
+                        : "guard threshold: unset"
+                  }`}
                 />
                 <dl className="grid grid-cols-2 gap-4 md:grid-cols-6">
                   <ChapterField label="Primary class & source">
@@ -407,7 +505,7 @@ export default function App() {
                         const effPSrc =
                           plan?.source ??
                           run.planner_source ??
-                          (plan?.model === "canned" ? "scripted" : null);
+                          null;
                         const effPMod = plan?.model ?? run.planner_model;
                         const isRemote = effPSrc === "remote";
                         return (
@@ -419,8 +517,12 @@ export default function App() {
                                 : "border-[var(--hairline-strong)] text-[var(--text-secondary)]"
                             )}
                           >
-                            PLANNER: {effPSrc ? effPSrc.toUpperCase() : "NOT_RECORDED"}
-                            {effPMod ? ` (${effPMod})` : ""}
+                            PLANNER:{" "}
+                            {isRemote
+                              ? `REAL (${effPMod ?? "remote"})`
+                              : effPSrc
+                                ? `CANNED (${effPMod ?? effPSrc})`
+                                : "NOT_RECORDED"}
                           </span>
                         );
                       })()}
@@ -512,9 +614,22 @@ export default function App() {
                         </span>
                       </ChapterField>
                       <ChapterField label="Threshold (config)">
-                        {activeLayer.guard.threshold_used !== null &&
-                        activeLayer.guard.threshold_used !== undefined ? (
+                        {activeLayer.guard.reason === "scripted_mock_guard" ||
+                        effectiveGuardSource === "scripted_mock_guard" ? (
+                          <span className="text-[var(--text-secondary)]">
+                            not applied - scripted mock guard
+                            {effectiveGuardThreshold !== null
+                              ? ` (configured: ${formatGuardThreshold(effectiveGuardThreshold, activeLayer.guard.region)})`
+                              : ""}
+                          </span>
+                        ) : activeLayer.guard.threshold_used !== null &&
+                          activeLayer.guard.threshold_used !== undefined ? (
                           activeLayer.guard.threshold_used.toFixed(6)
+                        ) : effectiveGuardThreshold !== null ? (
+                          formatGuardThreshold(
+                            effectiveGuardThreshold,
+                            activeLayer.guard.region
+                          )
                         ) : (
                           <NotRecorded label="Unset" />
                         )}
@@ -594,7 +709,9 @@ export default function App() {
                               : "text-[var(--text-secondary)]"
                           )}
                         >
-                          {(plan.source ?? run.planner_source ?? "scripted").toUpperCase()}
+                          {(plan.source ?? run.planner_source) === "remote"
+                            ? `REAL (${plan.model})`
+                            : `CANNED (${plan.source ?? run.planner_source ?? plan.model})`}
                         </span>{" "}
                         <span className="text-[var(--text-secondary)]">
                           ({plan.model}
@@ -756,7 +873,11 @@ export default function App() {
                   <ChapterHeading
                     number="06"
                     title="PRINTER STATE"
-                    rightMeta={printer?.state ?? "Not recorded"}
+                    rightMeta={
+                      isMockTransport
+                        ? `SIMULATED · ${printer?.state ?? "Not recorded"}`
+                        : printer?.state ?? "Not recorded"
+                    }
                   />
                   <UptimeCard
                     layers={layers}
@@ -768,6 +889,7 @@ export default function App() {
                     flowLivePct={flowLivePct}
                     speedLivePct={speedLivePct}
                     onSelectLayer={setSelectedLayer}
+                    isSimulated={isMockTransport}
                   />
                 </article>
 

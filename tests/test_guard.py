@@ -176,3 +176,20 @@ def test_guard_threshold_env_parsing(tmp_path: Path) -> None:
 
     empty_cfg = from_env(None)
     assert empty_cfg.guard_threshold is None
+
+
+def test_provisional_guard_threshold_logs_render_and_camera_labels(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GUARD_THRESHOLD", raising=False)
+    cfg = from_env(ROOT / ".env.example")
+    assert cfg.guard_threshold == pytest.approx(0.02)
+    assert cfg.is_provisional_guard_threshold is True
+
+    sw_cfg = _software_loop_config(tmp_path, DETECT_GCODE, guard_threshold=cfg.guard_threshold)
+    with caplog.at_level("WARNING", logger="gbac.pipeline"):
+        Pipeline.build(sw_cfg, run_id="run_guard_warn")
+    joined = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "tested on renders only, not camera frames" in joined
+    assert "10 px/mm" in joined
+    assert "real camera" in joined

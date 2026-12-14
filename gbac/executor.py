@@ -112,7 +112,33 @@ class Executor:
                     )
                     + "\n"
                 )
-            readback = self.client.state().to_dict()
+            try:
+                readback = self.client.state().to_dict()
+            except MoonrakerError as exc:
+                result = ExecutionResult(
+                    plan_id=verdict.plan_id,
+                    layer=layer,
+                    mode=self.mode,
+                    sent=(),
+                    readback={},
+                    all_ok=False,
+                    error=f"readback failed: {exc}",
+                    withheld=True,
+                    resume_sent=False,
+                    audit_events=(
+                        {
+                            "event": "command_withheld",
+                            "plan_id": verdict.plan_id,
+                            "commands": list(commands),
+                        },
+                    ),
+                )
+                raise MoonrakerError(
+                    f"readback failed in dryrun: {exc}",
+                    status_code=getattr(exc, "status_code", None),
+                    kind="readback_failed",
+                    execution_result=result,
+                ) from exc
             return ExecutionResult(
                 plan_id=verdict.plan_id,
                 layer=layer,
@@ -154,9 +180,19 @@ class Executor:
                 break
             sent.append(entry)
 
-        readback = self.client.state().to_dict()
-        all_ok = len(sent) == len(commands) and all(item["ok"] for item in sent)
-        return ExecutionResult(
+        readback_error: MoonrakerError | None = None
+        try:
+            readback = self.client.state().to_dict()
+        except MoonrakerError as exc:
+            readback = {}
+            readback_error = exc
+            error = f"readback failed: {exc}" if error is None else f"{error}; readback failed: {exc}"
+        all_ok = (
+            readback_error is None
+            and len(sent) == len(commands)
+            and all(item["ok"] for item in sent)
+        )
+        result = ExecutionResult(
             plan_id=verdict.plan_id,
             layer=layer,
             mode=self.mode,
@@ -170,6 +206,14 @@ class Executor:
                 {"event": "command_sent", **item} for item in sent if item["ok"]
             ),
         )
+        if readback_error is not None:
+            raise MoonrakerError(
+                f"readback failed after send: {readback_error}",
+                status_code=getattr(readback_error, "status_code", None),
+                kind="readback_failed",
+                execution_result=result,
+            ) from readback_error
+        return result
 
     def resume(self) -> bool:
         """Resume the print. Withheld in dryrun; recorded in mock."""

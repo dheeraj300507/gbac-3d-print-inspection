@@ -511,12 +511,23 @@ function adaptApiRun(detail) {
     frames_recorded: Boolean(detail.frames_recorded),
     started_at: detail.started_at ?? null,
     mode: detail.mode ?? null,
-    software_loop: Boolean(detail.software_loop || detail.mode === "software_loop"),
-    no_printer: Boolean(detail.no_printer || detail.mode === "mock" || detail.mode === "software_loop"),
+    run_source: detail.run_source ?? null,
+    transport: detail.transport ?? null,
+    software_loop: Boolean(detail.software_loop),
+    no_printer: Boolean(detail.no_printer),
     vision_source: detail.vision_source ?? null,
     vision_model: detail.vision_model ?? null,
     planner_source: detail.planner_source ?? null,
     planner_model: detail.planner_model ?? null,
+    planner_url_configured:
+      detail.planner_url_configured !== undefined
+        ? detail.planner_url_configured
+        : null,
+    guard_threshold:
+      detail.guard_threshold !== undefined ? detail.guard_threshold : null,
+    guard_source: detail.guard_source ?? null,
+    summary: detail.summary ?? null,
+    runtime: detail.runtime ?? null,
     final_outcome: detail.final_outcome ?? null,
     printer_specs: {
       name: "Recorded Run",
@@ -532,6 +543,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
   if (USE_FAKE_DATA) {
     return {
       isSynthetic: true,
+      runtime: null,
       runs: [
         {
           run_id: FAKE_RUN.run_id,
@@ -561,6 +573,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
   }
   const runsPayload = await runsRes.json();
   const runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
+  const runtime = runsPayload.runtime ?? null;
 
   const accuracy = accRes.ok
     ? await accRes.json()
@@ -575,6 +588,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
   if (!targetRunId) {
     return {
       isSynthetic: false,
+      runtime,
       runs: [],
       run: null,
       accuracy,
@@ -589,6 +603,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
 
   return {
     isSynthetic: false,
+    runtime: detailPayload.runtime ?? runtime,
     runs,
     run: adaptApiRun(detailPayload),
     accuracy,

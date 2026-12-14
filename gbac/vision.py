@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -455,8 +456,12 @@ class RemoteVision:
         call_id: str | None = None
         if isinstance(exchanges, list) and exchanges:
             last_ex = exchanges[-1]
-            if isinstance(last_ex, Mapping) and last_ex.get("response_id"):
-                call_id = str(last_ex["response_id"])
+            if isinstance(last_ex, Mapping):
+                raw_id = last_ex.get("call_id") or last_ex.get("response_id")
+                if raw_id:
+                    call_id = str(raw_id)
+        if call_id is None:
+            call_id = f"call_{secrets.token_hex(8)}"
 
         return VisionResult(
             layer=layer,

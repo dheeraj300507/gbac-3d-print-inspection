@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .config import ConfigError, from_env
+
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _RUNS_LIST_RE = re.compile(r"^/api/runs/?$")
@@ -164,6 +166,54 @@ def _extract_outcome(
     return "incomplete"
 
 
+def _runtime_provenance() -> dict[str, Any]:
+    """Read current backend run mode, planner configuration, and envelope metadata."""
+    try:
+        cfg = from_env()
+        mode = cfg.mode
+        planner_url = cfg.planner.base_url or cfg.llm_base_url
+        planner_url_configured = bool(planner_url)
+        planner_model = (
+            (cfg.planner.model or cfg.planner_model) if planner_url_configured else None
+        )
+        verifier_tolerance_provisional = cfg.is_provisional_tolerance
+        guard_threshold = cfg.guard_threshold
+        envelope_path = cfg.envelope_path
+    except (ConfigError, OSError, ValueError):
+        mode = None
+        planner_url_configured = False
+        planner_model = None
+        verifier_tolerance_provisional = True
+        guard_threshold = None
+        envelope_path = Path("configs/envelope.json")
+
+    envelope_version: str | None = None
+    envelope_status: str | None = None
+    try:
+        raw_env = json.loads(Path(envelope_path).read_text(encoding="utf-8"))
+        envelope_version = raw_env.get("version")
+        envelope_status = raw_env.get("status")
+    except (OSError, ValueError):
+        envelope_status = (
+            "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off."
+        )
+
+    return {
+        "mode": mode,
+        "planner_url_configured": planner_url_configured,
+        "planner_model": planner_model,
+        "transport": (
+            "mock"
+            if mode in ("mock", "software_loop")
+            else ("http" if mode else None)
+        ),
+        "envelope_version": envelope_version,
+        "envelope_status": envelope_status,
+        "verifier_tolerance_provisional": verifier_tolerance_provisional,
+        "guard_threshold": guard_threshold,
+    }
+
+
 def _summarize_run(run_dir: Path) -> dict[str, Any]:
     records = _read_audit(run_dir / "audit.jsonl")
     run_id = run_dir.name
@@ -201,6 +251,14 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
     vision_model = (
         summary_payload.get("vision_model") if summary_payload else None
     )
+    guard_source: str | None = (
+        summary_payload.get("guard_source") if summary_payload else None
+    )
+    guard_threshold: Any = (
+        summary_payload.get("guard_threshold")
+        if summary_payload and "guard_threshold" in summary_payload
+        else None
+    )
     for rec in records:
         ev = rec.get("event")
         payload = rec.get("payload") or {}
@@ -208,6 +266,15 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
             vmodel = payload.get("model") or rec.get("model")
             if vmodel:
                 vision_model = str(vmodel)
+        elif ev in ("guard_blocked", "guard_passed"):
+            if guard_source is None:
+                guard_source = (
+                    "scripted_mock_guard"
+                    if payload.get("reason") == "scripted_mock_guard"
+                    else "measurement_guard"
+                )
+            if guard_threshold is None and payload.get("threshold_used") is not None:
+                guard_threshold = payload.get("threshold_used")
         elif ev == "plan_proposed":
             pmodel = payload.get("model") or rec.get("model")
             if planner_model is None and pmodel:
@@ -216,14 +283,29 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
                 if payload.get("source"):
                     planner_source = str(payload["source"])
                 elif pmodel == "canned":
-                    planner_source = "scripted"
+                    planner_source = "canned" if mode == "mock" else "scripted"
                 elif pmodel:
                     planner_source = "remote"
+    if mode == "mock" and planner_source in (None, "scripted") and planner_model == "canned":
+        planner_source = "canned"
+
+    run_source = (
+        summary_payload.get("run_source")
+        if summary_payload and summary_payload.get("run_source") is not None
+        else ("canned" if mode == "mock" else mode)
+    )
+    transport = (
+        summary_payload.get("transport")
+        if summary_payload and summary_payload.get("transport") is not None
+        else ("mock" if mode in ("mock", "software_loop") else ("http" if mode else None))
+    )
 
     return {
         "run_id": run_id,
         "started_at": started_at,
         "mode": mode,
+        "run_source": run_source,
+        "transport": transport,
         "software_loop": mode == "software_loop"
         or bool(summary_payload and summary_payload.get("software_loop")),
         "no_printer": mode in ("mock", "software_loop")
@@ -234,6 +316,15 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
         "vision_model": vision_model,
         "planner_source": planner_source,
         "planner_model": planner_model,
+        "planner_url_configured": (
+            summary_payload.get("planner_url_configured")
+            if summary_payload and "planner_url_configured" in summary_payload
+            else (planner_source == "remote")
+        ),
+        "guard_threshold": guard_threshold,
+        "guard_source": guard_source or (
+            "scripted_mock_guard" if mode == "mock" else None
+        ),
         "layer_count": layer_count,
         "defect_classes": sorted(defects),
         "final_outcome": _extract_outcome(records, summary_payload),
@@ -368,7 +459,11 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             pmodel = payload.get("model") or rec.get("model")
             psource = payload.get("source")
             if psource is None:
-                psource = "scripted" if pmodel == "canned" else ("remote" if pmodel else None)
+                psource = (
+                    ("canned" if summary_info.get("mode") == "mock" else "scripted")
+                    if pmodel == "canned"
+                    else ("remote" if pmodel else None)
+                )
             slot["plan"] = {
                 "plan_id": payload.get("plan_id"),
                 "decision": payload.get("decision"),
@@ -439,6 +534,7 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
     ordered_layers = [layers_map[k] for k in sorted(layers_map)]
     return {
         **summary_info,
+        "runtime": _runtime_provenance(),
         "ground_truth": (
             {"layers": {str(k): v for k, v in sorted(gt.items())}}
             if gt is not None
@@ -580,7 +676,10 @@ def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
             path = urlparse(self.path).path
 
             if _RUNS_LIST_RE.match(path):
-                self._send_json(200, {"runs": list_runs(resolved_runs)})
+                self._send_json(
+                    200,
+                    {"runs": list_runs(resolved_runs), "runtime": _runtime_provenance()},
+                )
                 return
 
             if _ACCURACY_RE.match(path):

@@ -99,9 +99,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         pipeline = Pipeline.build(config, run_id=args.run_id)
-        if config.mode not in ("mock", "software_loop"):
-            pipeline.client.assert_ready()
-            pipeline.client.assert_objects()
+        pipeline.preflight()
         summary = pipeline.run(args.max_layer)
     except (ConfigError, MoonrakerError, FrameMissing) as exc:
         print(f"stopped: {exc}", file=sys.stderr)

@@ -39,6 +39,12 @@ PROVISIONAL_VERIFY_TOLERANCE: dict[str, float | None] = {
     "full": 0.013243,
 }
 
+# PROVISIONAL render-calibrated guard threshold (~4x margin either side between
+# clean renders at 0.0053 full / 0.0018 center and -30% flow renders at
+# 0.0537 full / 0.0876 center). Tested on renders only, not camera frames;
+# the rasterizer draws at 10 px/mm, so it says nothing at all about a real camera.
+PROVISIONAL_RENDER_GUARD_THRESHOLD: float = 0.02
+
 
 class ConfigError(ValueError):
     """A configuration value is missing or out of range."""
@@ -200,6 +206,14 @@ class RunConfig:
     def is_provisional_tolerance(self) -> bool:
         """True while verify_tolerance is still the provisional 3-step mapping."""
         return self.verify_tolerance == PROVISIONAL_VERIFY_TOLERANCE
+
+    @property
+    def is_provisional_guard_threshold(self) -> bool:
+        """True when guard_threshold is using the provisional render-only 0.02 value."""
+        return self.guard_threshold == PROVISIONAL_RENDER_GUARD_THRESHOLD or (
+            isinstance(self.guard_threshold, Mapping)
+            and any(v == PROVISIONAL_RENDER_GUARD_THRESHOLD for v in self.guard_threshold.values())
+        )
 
     def with_job(self, job: Job) -> "RunConfig":
         return replace(self, job=job)

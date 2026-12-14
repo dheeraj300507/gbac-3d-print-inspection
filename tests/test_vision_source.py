@@ -130,6 +130,7 @@ def test_scripted_and_no_vision_implement_protocol(tmp_path: Path) -> None:
         vision=ModelConfig(base_url=None, model=""),
         vision_model="",
         llm_base_url=None,
+        planner=ModelConfig(base_url="http://127.0.0.1:9", model="stub"),
     )
     built = Pipeline.build(cfg, run_id="run_novision")
     assert isinstance(built.vision, NoVision)
