@@ -259,18 +259,25 @@ class Pipeline:
 
     def inspect(self, layer: int) -> dict[str, Any]:
         if self.config.mode == "live":
-            state = self.client.state()
-            if state.state == "printing" and not state.is_paused:
-                paused = self.executor.pause()
-                self.audit.write(
-                    stage="supervisor",
-                    event="print_paused",
-                    payload={"reason": "layer_inspection", "sent": paused},
-                    layer=layer,
-                )
+            try:
+                state = self.client.state()
+                if state.state == "printing" and not state.is_paused:
+                    paused = self.executor.pause()
+                    self.audit.write(
+                        stage="supervisor",
+                        event="print_paused",
+                        payload={"reason": "layer_inspection", "sent": paused},
+                        layer=layer,
+                    )
+            except MoonrakerError as exc:
+                is_sd, sd_msg = self.client.is_shutdown()
+                self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+                return {"layer": layer, "klipper_shutdown": True, "error": str(exc)}
         capture_attempt = 1
         try:
             bundle = self._capture(layer, attempt=1)
+            if self._shutdown_handled:
+                return {"layer": layer, "klipper_shutdown": True}
             vision = self._analyse_vision(bundle, layer)
             self._record_vision(vision)
 
@@ -284,6 +291,8 @@ class Pipeline:
                 self.state["counters"]["retries"]["capture"] += 1
                 capture_attempt = 2
                 bundle = self._capture(layer, attempt=2)
+                if self._shutdown_handled:
+                    return {"layer": layer, "klipper_shutdown": True}
                 vision = self._analyse_vision(bundle, layer)
                 self._record_vision(vision)
                 gate = evaluate(
@@ -307,10 +316,16 @@ class Pipeline:
             # The frame is in hand, so the pause is over. Model calls run while the
             # next layer prints.
             self._resume(layer, reason="inspection frame captured")
+            if self._shutdown_handled:
+                return {"layer": layer, "klipper_shutdown": True}
         except FrameMissing as exc:
             return self._handle_capture_failure(
                 layer, exc, attempt=capture_attempt
             )
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return {"layer": layer, "klipper_shutdown": True, "error": str(exc)}
         finally:
             if (
                 self.config.mode == "live"
@@ -323,6 +338,9 @@ class Pipeline:
                     )
                 except MoonrakerError as exc:
                     self._handle_shutdown(layer, str(exc))
+
+        if self._shutdown_handled:
+            return {"layer": layer, "klipper_shutdown": True}
 
         due = self._verify_if_due(layer, bundle)
         if due in ("resumed", "blocked"):
@@ -386,7 +404,14 @@ class Pipeline:
         if self.config.mode in ("mock", "software_loop"):
             layer = self.config.inspect_every_layers
             while layer <= last:
-                self.inspect(layer)
+                try:
+                    self.inspect(layer)
+                except MoonrakerError as exc:
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+                    break
+                if self._shutdown_handled:
+                    break
                 layer += self.config.inspect_every_layers
             return self._finish_run()
 
@@ -544,7 +569,8 @@ class Pipeline:
             try:
                 self.inspect(layer)
             except MoonrakerError as exc:
-                self._handle_shutdown(layer, str(exc))
+                is_sd, sd_msg = self.client.is_shutdown()
+                self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
                 break
 
             if self._shutdown_handled:
@@ -559,11 +585,17 @@ class Pipeline:
     # -- planning -----------------------------------------------------------
 
     def _plan_and_apply(self, layer: int, gate: GateVerdict) -> None:
+        try:
+            printer_state = self.client.state()
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return
         context = build_context(
             run_id=self.run_id,
             layer=layer,
             gate=gate,
-            state=self.client.state(),
+            state=printer_state,
             job=self.config.job,
             envelope=self.envelope,
             fix_delay_layers=self.config.fix_delay_layers,
@@ -593,7 +625,12 @@ class Pipeline:
             layer=layer,
             model=plan.model,
         )
-        verdict = self._validate(plan, forbidden_commands=forbidden)
+        try:
+            verdict = self._validate(plan, forbidden_commands=forbidden)
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return
         decision = decide_after_validation(
             verdict, replans_used=self.state["counters"]["replans_used"]
         )
@@ -625,7 +662,12 @@ class Pipeline:
                 layer=layer,
                 model=plan.model,
             )
-            verdict = self._validate(plan, forbidden_commands=forbidden)
+            try:
+                verdict = self._validate(plan, forbidden_commands=forbidden)
+            except MoonrakerError as exc:
+                is_sd, sd_msg = self.client.is_shutdown()
+                self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+                return
             decision = decide_after_validation(
                 verdict, replans_used=self.state["counters"]["replans_used"]
             )
@@ -635,7 +677,12 @@ class Pipeline:
             self._flag_human(layer, decision, self.state["vision"].get(layer), None)
             return
 
-        before = self.client.state()
+        try:
+            before = self.client.state()
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return
         result = self.executor.execute(verdict, layer)
         self.state["executions"].append(result)
         for event in result.audit_events:
@@ -647,6 +694,12 @@ class Pipeline:
                 inputs_ref=verdict.plan_id,
             )
         if not result.all_ok:
+            is_sd, sd_msg = self.client.is_shutdown()
+            if is_sd:
+                self._handle_shutdown(
+                    layer, sd_msg or result.error or "klipper shutdown"
+                )
+                return
             self.state["safety_flags"].append(f"send_failed_at_layer_{layer}")
             self._flag_human(
                 layer,
@@ -761,6 +814,14 @@ class Pipeline:
             str(fix["commands"][0]), self._state_from(fix["before_state"])
         )
         if command is not None:
+            try:
+                current_state = self.client.state()
+            except MoonrakerError as exc:
+                is_sd, sd_msg = self.client.is_shutdown()
+                self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+                self.state["pending_rollback"] = {"plan_id": fix["plan_id"]}
+                self.state["active_fix"] = None
+                return "blocked"
             rollback_verdict = validate_plan(
                 FixPlan(
                     plan_id=f"{fix['plan_id']}_rollback",
@@ -775,8 +836,8 @@ class Pipeline:
                     model="code",
                 ),
                 ValidatorState(
-                    hotend_target_c=self.client.state().hotend_target,
-                    z_offset_total_mm=self.client.state().z_offset_mm,
+                    hotend_target_c=current_state.hotend_target,
+                    z_offset_total_mm=current_state.z_offset_mm,
                 ),
                 self.envelope,
                 replans_used=0,
@@ -785,14 +846,38 @@ class Pipeline:
             if rollback_verdict.allowed:
                 result: ExecutionResult = self.executor.execute(rollback_verdict, layer)
                 self.state["executions"].append(result)
-                verdict = verdict.with_rollback(command, None)
-                self.audit.write(
-                    stage="verifier",
-                    event="fix_rolled_back",
-                    payload={"plan_id": fix["plan_id"], "command": command},
-                    layer=layer,
-                    inputs_ref=fix["plan_id"],
-                )
+                if result.all_ok:
+                    verdict = verdict.with_rollback(command, None)
+                    self.audit.write(
+                        stage="verifier",
+                        event="fix_rolled_back",
+                        payload={"plan_id": fix["plan_id"], "command": command},
+                        layer=layer,
+                        inputs_ref=fix["plan_id"],
+                    )
+                else:
+                    is_sd, sd_msg = self.client.is_shutdown()
+                    if is_sd:
+                        self._handle_shutdown(
+                            layer, sd_msg or result.error or "klipper shutdown"
+                        )
+                    else:
+                        self.state["safety_flags"].append(
+                            f"rollback_failed_at_layer_{layer}"
+                        )
+                        self._flag_human(
+                            layer,
+                            Decision(
+                                next="human",
+                                reason_code="safety_flag",
+                                reason=f"rollback command failed to send: {result.error}",
+                            ),
+                            vision,
+                            bundle,
+                        )
+                    self.state["pending_rollback"] = {"plan_id": fix["plan_id"]}
+                    self.state["active_fix"] = None
+                    return "blocked"
             else:
                 self._flag_human(
                     layer,
@@ -921,9 +1006,18 @@ class Pipeline:
         watchdog_resumed = False
         try:
             self._resume(layer, reason=f"camera watchdog resume: {exc}")
-            watchdog_resumed = True
+            watchdog_resumed = not self._shutdown_handled
         except MoonrakerError as mr_exc:
             self._handle_shutdown(layer, str(mr_exc))
+
+        if self._shutdown_handled:
+            return {
+                "layer": layer,
+                "capture_failed": True,
+                "error": str(exc),
+                "watchdog_resumed": False,
+                "klipper_shutdown": True,
+            }
 
         safe_state = self._safe_state_dict()
         frame_source = getattr(self.capture, "frame_source", None)
@@ -1046,12 +1140,17 @@ class Pipeline:
     def _resume(self, layer: int, *, reason: str) -> None:
         if layer in self._resumed_layers:
             return
-        if self.config.mode == "live":
-            state = self.client.state()
-            if not state.is_paused:
-                self._resumed_layers.add(layer)
-                return
-        sent = self.executor.resume()
+        try:
+            if self.config.mode == "live":
+                state = self.client.state()
+                if not state.is_paused:
+                    self._resumed_layers.add(layer)
+                    return
+            sent = self.executor.resume()
+        except MoonrakerError as exc:
+            is_sd, sd_msg = self.client.is_shutdown()
+            self._handle_shutdown(layer, sd_msg or str(exc) if is_sd else str(exc))
+            return
         self._resumed_layers.add(layer)
         self.audit.write(
             stage="supervisor",
@@ -1078,7 +1177,7 @@ class Pipeline:
             images=images,
             vision_observation=vision.summary if vision else "",
             reason=_HUMAN_REASON.get(decision.reason_code, "uncertain"),
-            printer_state=self.client.state().to_dict(),
+            printer_state=self._safe_state_dict(),
         )
         self.state["human_flags"].append(flag)
         self.audit.write(

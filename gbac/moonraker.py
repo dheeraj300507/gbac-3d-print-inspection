@@ -202,7 +202,7 @@ class MoonrakerClient:
             info = self.info()
         except MoonrakerError as exc:
             return True, str(exc)
-        state = str(info.get("state", "unknown"))
+        state = str(info.get("state", info.get("klippy_state", "unknown")))
         if state in ("shutdown", "error"):
             msg = info.get("state_message") or f"klippy is {state!r}"
             return True, str(msg)

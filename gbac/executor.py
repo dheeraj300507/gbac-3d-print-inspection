@@ -112,15 +112,23 @@ class Executor:
                     )
                     + "\n"
                 )
-            readback = self.client.state().to_dict()
+            readback: dict[str, Any]
+            all_ok = True
+            error: str | None = None
+            try:
+                readback = self.client.state().to_dict()
+            except MoonrakerError as exc:
+                readback = {"error": str(exc)}
+                all_ok = False
+                error = str(exc)
             return ExecutionResult(
                 plan_id=verdict.plan_id,
                 layer=layer,
                 mode=self.mode,
                 sent=(),
                 readback=readback,
-                all_ok=True,
-                error=None,
+                all_ok=all_ok,
+                error=error,
                 withheld=True,
                 resume_sent=False,
                 audit_events=(
@@ -154,8 +162,18 @@ class Executor:
                 break
             sent.append(entry)
 
-        readback = self.client.state().to_dict()
-        all_ok = len(sent) == len(commands) and all(item["ok"] for item in sent)
+        try:
+            readback = self.client.state().to_dict()
+            readback_ok = True
+        except MoonrakerError as exc:
+            readback = {"error": str(exc)}
+            readback_ok = False
+            error = error or str(exc)
+        all_ok = (
+            readback_ok
+            and len(sent) == len(commands)
+            and all(item["ok"] for item in sent)
+        )
         return ExecutionResult(
             plan_id=verdict.plan_id,
             layer=layer,
