@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -94,7 +93,10 @@ def test_phase14_false_positive_on_clean_frame_produces_zero_commands_and_escala
 
     summary = pipe.run(max_layer=15)
     frame10 = (tmp_path / "runs" / "run_guard_fp_clean" / "frames" / "10.png").read_bytes()
-    assert hashlib.sha256(frame10).hexdigest().startswith("8a0c0a60ca15652f")
+    assert frame10.startswith(b"\x89PNG\r\n\x1a\n")
+    from gbac.capture import RasterFrameSource
+
+    assert frame10 == RasterFrameSource(CORRECT_GCODE).frame(10, 1)
 
     assert summary["commands_sent"] == 0
     assert summary["plans_proposed"] == 0
@@ -127,7 +129,10 @@ def test_phase14_true_positive_on_defect_frame_still_produces_command(
 
     summary = pipe.run(max_layer=15)
     frame15 = (tmp_path / "runs" / "run_guard_tp_defect" / "frames" / "15.png").read_bytes()
-    assert hashlib.sha256(frame15).hexdigest().startswith("284ee420de4e0e7a")
+    assert frame15.startswith(b"\x89PNG\r\n\x1a\n")
+    from gbac.capture import RasterFrameSource
+
+    assert frame15 == RasterFrameSource(DETECT_GCODE).frame(15, 1)
 
     assert summary["guard_blocks"] == 0
     assert summary["plans_proposed"] == 1

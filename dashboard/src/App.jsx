@@ -97,7 +97,6 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [compareMode, setCompareMode] = useState(false);
   const [activeStepIndex, setActiveStepIndex] = useState(null);
-  const [machineTick, setMachineTick] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -163,15 +162,6 @@ export default function App() {
   }, [layers]);
 
   useEffect(() => {
-    setMachineTick(0);
-    if (reduced || selectedLayer === null) return undefined;
-    const timer = setInterval(() => {
-      setMachineTick((t) => (t + 1) % 600);
-    }, 250);
-    return () => clearInterval(timer);
-  }, [selectedLayer, reduced]);
-
-  useEffect(() => {
     if (!isPlaying || reduced || layers.length === 0) return undefined;
     const timer = setInterval(() => {
       setSelectedLayer((prev) => {
@@ -228,22 +218,9 @@ export default function App() {
   const plan = activeLayer?.plan ?? null;
   const execution = activeLayer?.execution ?? null;
 
-  const phase = machineTick * 0.25 + (activeLayer?.layer ?? 0) * 0.65;
-  const hotendLive =
-    printer?.hotend_temperature !== null &&
-    printer?.hotend_temperature !== undefined
-      ? printer.hotend_temperature + (reduced ? 0 : 0.08 * Math.sin(phase))
-      : null;
-
-  const bedLive =
-    printer?.bed_temperature !== null && printer?.bed_temperature !== undefined
-      ? printer.bed_temperature + (reduced ? 0 : 0.06 * Math.cos(phase * 0.8))
-      : null;
-
-  const printTimeLive =
-    printer?.print_time !== null && printer?.print_time !== undefined
-      ? printer.print_time + (reduced ? 0 : machineTick * 0.25)
-      : null;
+  const hotendLive = printer?.hotend_temperature ?? null;
+  const bedLive = printer?.bed_temperature ?? null;
+  const printTimeLive = printer?.print_time ?? null;
 
   const flowLivePct =
     printer?.extrude_factor !== null && printer?.extrude_factor !== undefined
@@ -904,8 +881,8 @@ export default function App() {
                     title="PRINTER STATE"
                     rightMeta={
                       isMockTransport
-                        ? `SIMULATED · ${printer?.state ?? "Not recorded"}`
-                        : printer?.state ?? "Not recorded"
+                        ? `SIMULATED · ${printer?.state ?? "Not recorded"} · captured ${activeLayer.captured_at ?? "Not recorded"}`
+                        : `${printer?.state ?? "Not recorded"} · captured ${activeLayer.captured_at ?? "Not recorded"}`
                     }
                   />
                   <UptimeCard

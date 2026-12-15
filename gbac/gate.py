@@ -40,6 +40,7 @@ REASONS = frozenset(
         "not_fixable_escalate",
         "parse_failed",
         "vision_not_configured",
+        "vision_no_frame",
         "vision_unparseable",
         "vision_repair_failed",
         "vision_timeout",
@@ -126,6 +127,7 @@ def evaluate(
         failure_reason = getattr(vision, "failure_reason", None)
         if failure_reason in (
             "vision_not_configured",
+            "vision_no_frame",
             "vision_unparseable",
             "vision_repair_failed",
             "vision_timeout",

@@ -36,6 +36,7 @@ from .contracts import ContractError
 from .envelope import Envelope
 from .executor import Executor, ExecutionResult, inverse_command
 from .gate import GateVerdict, evaluate
+from .ground_truth import generate_ground_truth_for_run
 from .guard import MeasurementGuard, ScriptedGuard
 from .history import RepairHistoryStore
 from .info import build_context
@@ -238,7 +239,7 @@ class Pipeline:
         if config.camera.top_url:
             frame_source: Any = HttpFrameSource(config.camera.top_url)
         elif config.gcode_path is not None:
-            raster = RasterFrameSource(config.gcode_path)
+            raster = RasterFrameSource(config.gcode_path, client=client)
             frame_source = raster if raster.has_path_data else NoFrameSource()
         elif any(Path(config.frames_dir).glob("*.png")) or any(
             Path(config.frames_dir).glob("*.jpg")
@@ -331,7 +332,7 @@ class Pipeline:
             if config.mode == "mock"
             else MeasurementGuard(threshold=config.guard_threshold)
         )
-        envelope = Envelope.load(config.envelope_path)
+        envelope = Envelope.load(config.envelope_path, backend=printer_backend)
         audit = AuditLog(
             Path(config.runs_dir) / run_id / "audit.jsonl", run_id, config.mode
         )
@@ -466,7 +467,19 @@ class Pipeline:
             layer += self.config.inspect_every_layers
         summary = self.summary()
         self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        self._maybe_generate_ground_truth()
         return summary
+
+    def _maybe_generate_ground_truth(self) -> None:
+        if self.config.gcode_path is None:
+            return
+        gcode_path = Path(self.config.gcode_path)
+        if not gcode_path.is_file() or not self.audit.path.is_file():
+            return
+        try:
+            generate_ground_truth_for_run(self.audit.path.parent, gcode_path)
+        except ValueError as exc:
+            logger.debug("Skipping ground_truth.json generation: %s", exc)
 
     def _run_serial(self, *, max_layer: int | None = None) -> dict[str, Any]:
         if self.config.gcode_path is None:
@@ -481,9 +494,24 @@ class Pipeline:
                 not getattr(ex, "withheld", True) and getattr(ex, "all_ok", False)
                 for ex in new_execs
             )
+            latest_decision = (
+                self.state["decisions"][-1] if self.state["decisions"] else None
+            )
+            decision_is_human = (
+                latest_decision is not None and latest_decision.next == "human"
+            )
+            has_safety_or_rollback = bool(self.state["safety_flags"]) or (
+                self.state["pending_rollback"] is not None
+            )
             return {
                 "inspect": inspect_result,
                 "correction_dispatched": dispatched,
+                "decision": (
+                    latest_decision.to_dict() if latest_decision is not None else None
+                ),
+                "safety_flags": list(self.state["safety_flags"]),
+                "pending_rollback": self.state["pending_rollback"] is not None,
+                "stop_streaming": decision_is_human and has_safety_or_rollback,
             }
 
         stream_result = runner.stream(
@@ -495,6 +523,7 @@ class Pipeline:
         summary = self.summary()
         summary["stream"] = stream_result.to_dict()
         self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        self._maybe_generate_ground_truth()
         return summary
 
     # -- planning -----------------------------------------------------------
@@ -682,6 +711,7 @@ class Pipeline:
             defect_class=fix["defect_class"],
             region=fix["region"],
             tolerance=self.config.verify_tolerance,
+            after_layer=layer,
         )
         self.state["verifies"].append(verdict)
         self.history.record_attempt(

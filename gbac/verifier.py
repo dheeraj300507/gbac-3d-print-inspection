@@ -246,22 +246,25 @@ class ScriptedVerifier:
         defect_class: str | None,
         region: str,
         tolerance: Any = None,
+        after_layer: int | None = None,
     ) -> VerifyVerdict:
         before_layer = int(fix["before_layer"])
-        after_layer = int(fix["fix_layer"])
+        resolved_after_layer = (
+            int(after_layer) if after_layer is not None else int(fix["fix_layer"])
+        )
         if isinstance(self.script, str):
             verdict = self.script
         else:
-            verdict = self.script.get((before_layer, after_layer), "better")
+            verdict = self.script.get((before_layer, resolved_after_layer), "better")
         return VerifyVerdict(
             plan_id=plan_id,
-            layer=after_layer,
+            layer=resolved_after_layer,
             verdict=verdict,
-            reason=f"scripted verdict {verdict!r} for layers {before_layer} to {after_layer}",
+            reason=f"scripted verdict {verdict!r} for layers {before_layer} to {resolved_after_layer}",
             defect_class=defect_class,
             region=region,
             before_layer=before_layer,
-            after_layer=after_layer,
+            after_layer=resolved_after_layer,
             rollback=None,
             tolerance_used="scripted",
             attempt_outcome=verdict,
@@ -317,9 +320,12 @@ class DifferenceVerifier:
         defect_class: str | None,
         region: str,
         tolerance: Mapping[str, float | None] | float | None = None,
+        after_layer: int | None = None,
     ) -> VerifyVerdict:
         before_layer = int(fix["before_layer"])
-        after_layer = int(fix["fix_layer"])
+        resolved_after_layer = (
+            int(after_layer) if after_layer is not None else int(fix["fix_layer"])
+        )
         raw_tol = tolerance if tolerance is not None else self.tolerance
 
         def answer(
@@ -330,13 +336,13 @@ class DifferenceVerifier:
         ) -> VerifyVerdict:
             return VerifyVerdict(
                 plan_id=plan_id,
-                layer=after_layer,
+                layer=resolved_after_layer,
                 verdict=verdict,
                 reason=reason,
                 defect_class=defect_class,
                 region=region,
                 before_layer=before_layer,
-                after_layer=after_layer,
+                after_layer=resolved_after_layer,
                 rollback=None,
                 tolerance_used=tol_used,
                 attempt_outcome=verdict,

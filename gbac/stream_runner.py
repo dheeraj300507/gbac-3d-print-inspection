@@ -12,11 +12,51 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import ConfigError, RunConfig
+from .envelope import FAMILY_Z_OFFSET
 from .moonraker import MoonrakerError
 from .printer_client import PrinterClient
 
 _LAYER_CHANGE_RE = re.compile(r"^;\s*LAYER_CHANGE\b", re.IGNORECASE)
 _CURA_LAYER_RE = re.compile(r"^;\s*LAYER:(\d+)\b", re.IGNORECASE)
+_KLIPPER_NAMED_RE = re.compile(r"^[A-Z][A-Z0-9]*_[A-Z0-9_]+$")
+_KLIPPER_ONLY_COMMANDS = frozenset(
+    {
+        "BED_MESH_CALIBRATE",
+        "SET_PRINT_STATS_INFO",
+        FAMILY_Z_OFFSET,
+        "PAUSE",
+        "RESUME",
+        "SAVE_GCODE_STATE",
+        "RESTORE_GCODE_STATE",
+    }
+)
+
+
+def _is_klipper_only_line(line: str) -> bool:
+    command = line.split(";", 1)[0].strip()
+    if not command:
+        return False
+    opcode = command.split()[0].upper()
+    return opcode in _KLIPPER_ONLY_COMMANDS or bool(_KLIPPER_NAMED_RE.match(opcode))
+
+
+def _should_stop_streaming(frame_result: Mapping[str, Any]) -> bool:
+    if frame_result.get("stop_streaming") or frame_result.get("stop"):
+        return True
+    decision_val = frame_result.get("decision")
+    decision_next = (
+        decision_val.get("next")
+        if isinstance(decision_val, Mapping)
+        else decision_val
+    )
+    has_safety = bool(frame_result.get("safety_flag") or frame_result.get("safety_flags"))
+    has_pending_rollback = bool(frame_result.get("pending_rollback"))
+    if decision_next == "human" and (has_safety or has_pending_rollback):
+        return True
+    inspect_val = frame_result.get("inspect")
+    if isinstance(inspect_val, Mapping) and inspect_val.get("stopped_at") == "blocked":
+        return True
+    return False
 
 
 def _is_layer_marker(line: str) -> bool:
@@ -31,26 +71,27 @@ def _invoke_callback(
 ) -> Any:
     try:
         sig = inspect.signature(callback)
-        positional = [
-            p
-            for p in sig.parameters.values()
-            if p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            )
-        ]
-        has_varargs = any(
-            p.kind == inspect.Parameter.VAR_POSITIONAL
-            for p in sig.parameters.values()
-        )
-        if has_varargs or len(positional) >= 2:
-            return callback(layer, park_position)
-        if len(positional) == 1:
-            return callback(layer)
-        return callback()
     except (TypeError, ValueError):
         return callback(layer)
+
+    positional = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL
+        for p in sig.parameters.values()
+    )
+    if has_varargs or len(positional) >= 2:
+        return callback(layer, park_position)
+    if len(positional) == 1:
+        return callback(layer)
+    return callback()
 
 
 @dataclass(frozen=True)
@@ -106,6 +147,7 @@ class StreamResult:
     layers_seen: int
     captures: tuple[CaptureRecord, ...]
     aborted: bool = False
+    stopped: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -113,6 +155,7 @@ class StreamResult:
             "layers_seen": self.layers_seen,
             "captures": [record.to_dict() for record in self.captures],
             "aborted": self.aborted,
+            "stopped": self.stopped,
         }
 
 
@@ -136,6 +179,7 @@ class StreamRunner:
         self.captures: list[CaptureRecord] = []
         self.abort_record: StreamAbort | None = None
         self._suppress_until_layer: int | None = None
+        self._stop_requested = False
 
     def notify_correction_dispatched(self, layer: int) -> None:
         """Suppress captures for `config.fix_delay_layers` layers after `layer`."""
@@ -147,7 +191,7 @@ class StreamRunner:
             return False
         if (
             self._suppress_until_layer is not None
-            and layer <= self._suppress_until_layer
+            and layer < self._suppress_until_layer
         ):
             return False
         return layer % self.config.inspect_every_layers == 0
@@ -224,6 +268,8 @@ class StreamRunner:
                 frame_result.get("commands_sent") or 0
             ) > 0:
                 self.notify_correction_dispatched(layer)
+            if _should_stop_streaming(frame_result):
+                self._stop_requested = True
 
         record = CaptureRecord(
             layer=layer,
@@ -259,11 +305,15 @@ class StreamRunner:
         self.captures = []
         self.abort_record = None
         self._suppress_until_layer = None
+        self._stop_requested = False
 
+        is_serial = self.config.resolved_printer == "serial"
         try:
             with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
                 for raw_line in handle:
                     line = raw_line.rstrip("\r\n")
+                    if is_serial and _is_klipper_only_line(line):
+                        continue
                     is_layer = _is_layer_marker(line)
                     is_new_layer = False
                     if is_layer:
@@ -283,6 +333,8 @@ class StreamRunner:
                         and self._should_capture(current_layer)
                     ):
                         self._run_capture_window(current_layer, lines_sent, callback)
+                        if self._stop_requested:
+                            break
         except MoonrakerError as exc:
             drained = (
                 self.client.drain() if hasattr(self.client, "drain") else ""
@@ -303,4 +355,5 @@ class StreamRunner:
             layers_seen=current_layer,
             captures=tuple(self.captures),
             aborted=False,
+            stopped=self._stop_requested,
         )

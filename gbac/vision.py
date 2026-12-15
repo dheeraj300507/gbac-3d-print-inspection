@@ -374,6 +374,25 @@ class RemoteVision:
         prompt_hash = (
             "sha256:" + hashlib.sha256(rendered_prompt.encode("utf-8")).hexdigest()[:16]
         )
+        if not images:
+            msg = "vision_no_frame: no frame image bytes provided"
+            return VisionResult(
+                layer=layer,
+                report={},
+                parse_ok=False,
+                parse_error=msg,
+                model=self.model,
+                prompt_hash=prompt_hash,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                images_ref=images_ref,
+                failure_reason="vision_no_frame",
+                source=self.source,
+                status="vision_no_frame",
+                prompt=rendered_prompt,
+                error=msg,
+                job_context=False,
+                call_id=None,
+            )
         schema = contracts.load_schema(contracts.VISION_REPORT)
         parse_error: str | None = None
         failure_reason: str | None = None

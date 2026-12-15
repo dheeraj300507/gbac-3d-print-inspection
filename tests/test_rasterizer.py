@@ -185,3 +185,35 @@ def test_supersampled_stroke_width_varies_continuously_with_flow() -> None:
     assert f_095.px_per_mm == f_100.px_per_mm == 10.0
     assert f_095.bbox == f_100.bbox
     assert f_095.image.mode == "L"
+
+
+def test_raster_frame_source_scales_de_by_extrude_factor(tmp_path: Path) -> None:
+    from gbac.capture import CaptureNode, RasterFrameSource
+    from gbac.mock_transport import MockTransport
+    from gbac.moonraker import MoonrakerClient
+
+    gcode_file = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "frames"
+        / "00-neptune4pro-detect-under-extrude.gcode"
+    )
+    client = MoonrakerClient(MockTransport())
+    source = RasterFrameSource(gcode_file, client=client)
+    capture = CaptureNode(
+        client,
+        source,
+        runs_dir=tmp_path / "runs",
+        run_id="run_flow_scale",
+        mode="mock",
+    )
+
+    png_100 = source.frame(20, 1)
+    bundle_100 = capture.capture(20, 1)
+    assert png_100 == bundle_100.top_bytes
+
+    client.gcode_script("M221 S105")
+    png_105 = source.frame(20, 1)
+    bundle_105 = capture.capture(20, 1)
+    assert png_105 == bundle_105.top_bytes
+    assert png_105 != png_100

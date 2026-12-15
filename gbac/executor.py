@@ -72,6 +72,10 @@ def inverse_command(command: str, before: PrinterState) -> str | None:
         if before.z_offset_mm is None:
             return None
         return f"SET_GCODE_OFFSET Z={before.z_offset_mm:g}"
+    if family == "M206":
+        if before.z_offset_mm is None:
+            return None
+        return f"M206 Z{before.z_offset_mm:g}"
     return None
 
 

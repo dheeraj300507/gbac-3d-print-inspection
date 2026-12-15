@@ -435,3 +435,38 @@ def test_repeated_fix_is_refused_with_distinct_rule(envelope: Envelope) -> None:
     )
     assert plan_verdict_obj.allowed is False
     assert plan_verdict_obj.failed_rule == "repeated_fix"
+
+
+def test_per_backend_envelope_allowlist_and_explicit_z_dispatch() -> None:
+    from dataclasses import replace
+    from pathlib import Path
+
+    env_path = Path(__file__).resolve().parents[1] / "configs" / "envelope.json"
+    moonraker_env = Envelope.load(env_path, backend="moonraker")
+    mock_env = Envelope.load(env_path, backend="mock")
+    serial_env = Envelope.load(env_path, backend="serial")
+
+    assert moonraker_env.allowlist == {"M221", "M220", "M104", "SET_GCODE_OFFSET"}
+    assert mock_env.allowlist == {"M221", "M220", "M104", "SET_GCODE_OFFSET"}
+    assert serial_env.allowlist == {"M221", "M220", "M104", "M206"}
+
+    # Serial refuses Klipper SET_GCODE_OFFSET and Moonraker refuses M206
+    assert check("SET_GCODE_OFFSET Z_ADJUST=0.05", state=STATE, envelope=serial_env).rule == "allowlist"
+    assert check("SET_GCODE_OFFSET Z_ADJUST=0.05", state=STATE, envelope=serial_env).allowed is False
+    assert check("M206 Z0.05", state=STATE, envelope=moonraker_env).rule == "allowlist"
+    assert check("M206 Z0.05", state=STATE, envelope=moonraker_env).allowed is False
+
+    # Serial accepts M206 within bounds and enforces parameter/step/total rules
+    assert check("M206 Z0.05", state=STATE, envelope=serial_env).allowed is True
+    assert check("M206 Z0.08", state=STATE, envelope=serial_env).rule == "z_offset_step"
+    assert check("M206 X1", state=STATE, envelope=serial_env).rule == "unsupported_parameter"
+    assert check("M206", state=STATE, envelope=serial_env).rule == "z_offset_syntax"
+
+    serial_actions = {a["id"]: a for a in serial_env.allowed_actions(205.0)}
+    assert serial_actions["z_offset"]["command_template"] == "M206 Z{n}"
+
+    # An unknown allowlisted family must NOT be treated as a Z-offset command
+    weird_env = replace(serial_env, allowlist=frozenset({"M221", "M220", "M104", "G92"}))
+    weird_res = check("G92 Z0", state=STATE, envelope=weird_env)
+    assert weird_res.allowed is False
+    assert weird_res.rule == "allowlist"

@@ -184,7 +184,9 @@ def test_fix_delay_suppresses_second_capture_on_layer_10(
     client = SerialPrinterClient("COM8", serial_port=fake)
     client.open()
 
-    cfg = _make_serial_config(
+    # With strict `<` suppression, layers < 5 + fix_delay_layers are suppressed,
+    # while layer == 5 + fix_delay_layers (the due fix_layer) is captured.
+    cfg_due = _make_serial_config(
         tmp_path,
         frames_dir,
         repo_root,
@@ -192,18 +194,35 @@ def test_fix_delay_suppresses_second_capture_on_layer_10(
         inspect_every_layers=5,
         fix_delay_layers=5,
     )
-    seen_layers: list[int] = []
+    seen_due: list[int] = []
+    runner_due = StreamRunner(
+        client,
+        cfg_due,
+        capture_callback=lambda layer: (seen_due.append(layer), {"correction_dispatched": layer == 5})[1],
+    )
+    res_due = runner_due.stream(gcode_path)
+    assert seen_due == [5, 10]
+    assert [c.layer for c in res_due.captures] == [5, 10]
 
-    def on_capture(layer: int) -> dict[str, object]:
-        seen_layers.append(layer)
-        return {"correction_dispatched": layer == 5}
-
-    runner = StreamRunner(client, cfg, capture_callback=on_capture)
-    result = runner.stream(gcode_path)
-
-    assert seen_layers == [5]
-    assert len(result.captures) == 1
-    assert result.captures[0].layer == 5
+    # When fix_delay_layers=6 (suppress until < 11), layer 10 is suppressed.
+    cfg_sup = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=3,
+        inspect_every_layers=5,
+        fix_delay_layers=6,
+    )
+    seen_sup: list[int] = []
+    runner_sup = StreamRunner(
+        client,
+        cfg_sup,
+        capture_callback=lambda layer: (seen_sup.append(layer), {"correction_dispatched": layer == 5})[1],
+    )
+    res_sup = runner_sup.stream(gcode_path)
+    assert seen_sup == [5]
+    assert len(res_sup.captures) == 1
+    assert res_sup.captures[0].layer == 5
 
 
 def test_keepalive_fires_and_timeout_aborts_with_unreachable(
@@ -383,3 +402,114 @@ def test_both_layer_marker_styles_capture_once_per_layer(
     assert result.layers_seen == 5
     assert [c.layer for c in result.captures] == [1, 2, 3, 4, 5]
     assert client.state().current_layer is None
+
+
+def test_klipper_fixture_streams_clean_on_fake_marlin_serial(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    fixture_gcode = (
+        repo_root / "fixtures" / "frames" / "00-neptune4pro-detect-under-extrude.gcode"
+    )
+    fake = FakeMarlinSerial()
+    for klipper_cmd in (
+        "BED_MESH_CALIBRATE",
+        "SET_PRINT_STATS_INFO",
+        "SET_GCODE_OFFSET",
+    ):
+        fake.hooks[klipper_cmd] = lambda cmd, _idx: [
+            f'echo:Unknown command: "{cmd}"\n'.encode("ascii"),
+            b"ok\n",
+        ]
+
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        gcode_path=fixture_gcode,
+        first_capture_layer=3,
+        inspect_every_layers=5,
+        fix_delay_layers=5,
+    )
+    runner = StreamRunner(client, cfg, capture_callback=None)
+    result = runner.stream(fixture_gcode, max_layer=3)
+
+    assert result.aborted is False
+    assert result.layers_seen >= 3
+    assert "G90" in fake.written
+    assert "M83" in fake.written
+    assert not any(
+        cmd.startswith(("BED_MESH_CALIBRATE", "SET_PRINT_STATS_INFO", "SET_GCODE_OFFSET"))
+        for cmd in fake.written
+    )
+
+
+def test_human_decision_with_safety_flag_or_pending_rollback_stops_streaming(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    gcode_path = tmp_path / "stop_on_human.gcode"
+    _write_layers_gcode(gcode_path, num_layers=6)
+
+    for extra_payload in (
+        {"decision": "human", "safety_flags": ["printer_http_error_at_layer_3"]},
+        {"decision": {"next": "human"}, "pending_rollback": True},
+    ):
+        fake = FakeMarlinSerial()
+        client = SerialPrinterClient("COM8", serial_port=fake)
+        client.open()
+        cfg = _make_serial_config(
+            tmp_path,
+            frames_dir,
+            repo_root,
+            first_capture_layer=3,
+            inspect_every_layers=3,
+            fix_delay_layers=0,
+        )
+        seen_layers: list[int] = []
+
+        def _make_cb(payload: dict[str, object]):
+            def _cb(layer: int) -> dict[str, object]:
+                seen_layers.append(layer)
+                return dict(payload)
+
+            return _cb
+
+        runner = StreamRunner(client, cfg, capture_callback=_make_cb(extra_payload))
+        result = runner.stream(gcode_path)
+
+        assert seen_layers == [3]
+        assert result.stopped is True
+        assert result.layers_seen == 3
+        assert "G1 X40 Y40 F3000" not in fake.written
+
+
+def test_invoke_callback_does_not_reinvoke_on_callback_value_error(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    gcode_path = tmp_path / "err_cb.gcode"
+    _write_layers_gcode(gcode_path, num_layers=3)
+
+    fake = FakeMarlinSerial()
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=3,
+        inspect_every_layers=3,
+        fix_delay_layers=0,
+    )
+    calls: list[tuple[int, object]] = []
+
+    def failing_cb(layer: int, pos: tuple[float, float, float]) -> dict[str, object]:
+        calls.append((layer, pos))
+        raise ValueError("verifier image size mismatch")
+
+    runner = StreamRunner(client, cfg, capture_callback=failing_cb)
+    with pytest.raises(ValueError, match="verifier image size mismatch"):
+        runner.stream(gcode_path)
+
+    assert len(calls) == 1

@@ -1,9 +1,9 @@
-Checked against commit: a0e893b674dfea1a0ab8cea2d5f8ff3943135c6e | Date: 2026-12-14
+Checked against commit: b47dc08c755d069148d3f40471444cf012238bb8 (+ Steps 1-10 working tree) | Date: 2026-12-15
 This file is updated at the end of every phase, before reporting. If the header phase count is behind the code, the file is out of date.
 
 # GBAC Engineering Study Guide
 
-Last updated: 2026-12-14 | Commit: a0e893b674dfea1a0ab8cea2d5f8ff3943135c6e | Phases: 20 (0, 1, 1.5, 2, 3, 3.5, 4, 5, 6, 7 Part 2, 7.5, 8, 9, 10, 11, 12B, 13B, 14, 15, 16) | Tests: 250 passed
+Last updated: 2026-12-15 | Commit: b47dc08c755d069148d3f40471444cf012238bb8 | Phases: 20 (0, 1, 1.5, 2, 3, 3.5, 4, 5, 6, 7 Part 2, 7.5, 8, 9, 10, 11, 12B, 13B, 14, 15, 16) | Tests: 259 passed
 A closed-loop defect-detection and bounded-correction pipeline for Klipper/Moonraker (Elegoo Neptune 4 class) and Marlin USB serial FDM printers behind a shared `PrinterClient` seam.
 
 ## For the assistant reading this
@@ -656,7 +656,7 @@ Dual-agent asymmetric context boundaries (`pixels_only` perception vs `job`-grou
 ## Phase 16 — `PrinterClient` seam, Marlin USB serial transport, `StreamRunner`, and `MoonrakerError` taxonomy
 
 **What we built**
-We decoupled `CaptureNode`, `Executor`, and `Pipeline` from `MoonrakerClient` behind a shared `PrinterClient` protocol (`gbac/printer_client.py`), implemented `SerialPrinterClient` (`gbac/serial_transport.py`) for Marlin 2.0.9.7 over USB serial (`pyserial==3.5` in `requirements.txt`), built `StreamRunner` (`gbac/stream_runner.py`) to stream G-code files line-by-line with park-and-settle capture windows and `M105` keepalives, added serial/park configuration variables in `gbac/config.py` and `.env.example`, and typed transport/readback failures via `MoonrakerError.kind` across `gbac/moonraker.py`, `gbac/serial_transport.py`, `gbac/executor.py`, and `gbac/pipeline.py` (`250` tests passing). A standalone diagnostic script (`tools/probe_printer.py`) was also created outside `gbac/`, while its temporary `probe.txt` transcript was removed from git and added to `.gitignore`.
+We decoupled `CaptureNode`, `Executor`, and `Pipeline` from `MoonrakerClient` behind a shared `PrinterClient` protocol (`gbac/printer_client.py`), implemented `SerialPrinterClient` (`gbac/serial_transport.py`) for Marlin 2.0.9.7 over USB serial (`pyserial==3.5` in `requirements.txt`), built `StreamRunner` (`gbac/stream_runner.py`) to stream G-code files line-by-line with park-and-settle capture windows and `M105` keepalives, added serial/park configuration variables in `gbac/config.py` and `.env.example`, and typed transport/readback failures via `MoonrakerError.kind` across `gbac/moonraker.py`, `gbac/serial_transport.py`, `gbac/executor.py`, and `gbac/pipeline.py` (`259` tests passing after hardening serial filtering, empty-frame vision handling, flow-scaled raster rendering, human stop flags, verifier `after_layer`, honest dashboard telemetry, auto ground truth, clean-checkout tests, and per-backend allowlist/envelope `M206` vs `SET_GCODE_OFFSET` dispatch). A standalone diagnostic script (`tools/probe_printer.py`) was also created outside `gbac/`, while its temporary `probe.txt` transcript was removed from git and added to `.gitignore`.
 
 **Why it exists**
 A college CoreXY printer running Marlin 2.0.9.7 over CH340 USB (`250000` baud, no Klipper/Moonraker, `Cap:EEPROM:0`, `Cap:EMERGENCY_PARSER:0`, no ABL, no Klipper `PAUSE`/`RESUME` or `SET_GCODE_OFFSET`) cannot expose HTTP status queries or hold an active print file in firmware pause. Driving the G-code stream from the host and wrapping Marlin serial behind the same `PrinterClient` contract lets `CaptureNode`, `Gate`, `MeasurementGuard`, `Planner`, `Validator`, `Executor`, and `DifferenceVerifier` run unchanged across Moonraker and Marlin without breaking `mock` or `software_loop`.

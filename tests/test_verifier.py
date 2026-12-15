@@ -338,3 +338,21 @@ def test_flow_sweep_by_region_returns_none_for_empty_region(tmp_path: Path) -> N
     assert sweep["regions"]["bottom_right"]["status"] == "insufficient_material"
     assert sweep["tolerance_map"]["top_left"] is not None
     assert sweep["tolerance_map"]["top_left"] > 0
+
+
+def test_difference_verifier_uses_passed_after_layer() -> None:
+    arr = np.zeros((30, 30), dtype=np.uint8)
+    arr[5:25, 5:25] = 200
+    verifier = DifferenceVerifier(tolerance={"full": 0.01})
+    verdict = verifier.verify(
+        plan_id="p_after",
+        before=arr,
+        after=arr,
+        fix={"before_layer": 15, "fix_layer": 20},
+        defect_class="under_extrusion",
+        region="full",
+        after_layer=25,
+    )
+    assert verdict.before_layer == 15
+    assert verdict.after_layer == 25
+    assert verdict.layer == 25
