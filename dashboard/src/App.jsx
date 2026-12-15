@@ -16,6 +16,31 @@ import { loadDashboardSnapshot } from "./data/runSource";
 import { useReducedMotion } from "./hooks/useReducedMotion";
 import { cn } from "./lib/utils";
 
+export function resolveRunTransport(run, runtime, activeMode, isSynthetic = false) {
+  if (run?.transport) return run.transport;
+  if (runtime?.transport) return runtime.transport;
+  if (isSynthetic || activeMode === "mock" || activeMode === "software_loop") {
+    return "mock";
+  }
+  return null;
+}
+
+export function formatTransportLabel(transport) {
+  if (transport === "mock") {
+    return "MOCK (MockTransport) — not a printer simulator and not a source of printer measurements.";
+  }
+  if (transport === "http") {
+    return "MOONRAKER (HttpTransport)";
+  }
+  if (transport === "serial") {
+    return "SERIAL (SerialPrinterClient)";
+  }
+  if (transport) {
+    return String(transport).toUpperCase();
+  }
+  return "Not recorded";
+}
+
 function verdictTextClass(verdict) {
   if (verdict === "better") return "text-[var(--verdict-better)]";
   if (verdict === "worse") return "text-[var(--verdict-worse)]";
@@ -237,8 +262,14 @@ export default function App() {
   const runsList = snapshot?.runs ?? [];
   const runtime = run?.runtime ?? snapshot?.runtime ?? null;
   const activeMode = run?.mode ?? runtime?.mode ?? null;
+  const effectiveTransport = resolveRunTransport(
+    run,
+    runtime,
+    activeMode,
+    Boolean(snapshot?.isSynthetic)
+  );
   const isMockTransport =
-    (run?.transport ?? runtime?.transport) === "mock" ||
+    effectiveTransport === "mock" ||
     Boolean(run?.no_printer) ||
     activeMode === "mock" ||
     activeMode === "software_loop";
@@ -360,9 +391,7 @@ export default function App() {
               <strong className="font-mono-duty text-[var(--text-primary)] uppercase">
                 Transport:
               </strong>{" "}
-              {(run?.transport ?? runtime?.transport ?? (activeMode === "live" || activeMode === "dryrun" ? "http" : "mock")) === "mock"
-                ? "In-process mock (MockTransport) — not a printer simulator and not a source of printer measurements."
-                : "HTTP Moonraker transport (HttpTransport)."}
+              {formatTransportLabel(effectiveTransport)}
             </span>
           </div>
         </div>

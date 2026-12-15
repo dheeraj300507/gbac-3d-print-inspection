@@ -11,7 +11,13 @@ from pathlib import Path
 
 from PIL import Image
 
-from gbac.api import compute_accuracy, create_server, get_run_detail, list_runs
+from gbac.api import (
+    _runtime_provenance,
+    compute_accuracy,
+    create_server,
+    get_run_detail,
+    list_runs,
+)
 from gbac.config import Job, RunConfig
 from gbac.pipeline import Pipeline
 from gbac.vision import CannedVision
@@ -559,3 +565,79 @@ def test_api_exposes_guard_threshold_and_source_from_run_record(
     assert detail_sw["guard_source"] == "measurement_guard"
     sw_l15 = next(item for item in detail_sw["layers"] if item["layer"] == 15)
     assert sw_l15["guard"]["threshold_used"] == 0.02
+
+
+def test_serial_transport_runtime_provenance_and_dashboard_label(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    import subprocess
+
+    monkeypatch.setenv("GBAC_MODE", "dryrun")
+    monkeypatch.setenv("GBAC_PRINTER", "serial")
+    monkeypatch.setenv("GBAC_SERIAL_PORT", "COM8")
+    assert _runtime_provenance()["transport"] == "serial"
+
+    monkeypatch.setenv("GBAC_MODE", "mock")
+    monkeypatch.setenv("GBAC_PRINTER", "")
+    assert _runtime_provenance()["transport"] == "mock"
+
+    monkeypatch.setenv("GBAC_MODE", "dryrun")
+    monkeypatch.setenv("GBAC_PRINTER", "")
+    assert _runtime_provenance()["transport"] == "http"
+
+    runs_dir = tmp_path / "runs"
+    run_id = "run_20261214T211000_serial"
+    events = _sample_events(run_id, frames_recorded=False)
+    events[-1]["payload"]["transport"] = "serial"
+    events[-1]["payload"]["no_printer"] = False
+    _write_audit(runs_dir / run_id, events)
+
+    runs = list_runs(runs_dir)
+    assert runs[0]["transport"] == "serial"
+    detail = get_run_detail(runs_dir, run_id)
+    assert detail["transport"] == "serial"
+
+    node_exe = shutil.which("node")
+    esbuild_dir = ROOT / "dashboard" / "node_modules" / "esbuild"
+    assert node_exe is not None and esbuild_dir.exists()
+
+    script = (
+        "const fs = require('fs');\n"
+        "const esbuild = require('./node_modules/esbuild');\n"
+        "const src = fs.readFileSync('src/App.jsx', 'utf8');\n"
+        "const out = esbuild.transformSync(src, { loader: 'jsx', format: 'cjs' }).code;\n"
+        "const m = { exports: {} };\n"
+        "const fn = new Function('exports', 'require', 'module', out);\n"
+        "fn(m.exports, (id) => (id.startsWith('.') || id === 'react' || id === 'lucide-react' ? {} : require(id)), m);\n"
+        "const { resolveRunTransport, formatTransportLabel } = m.exports;\n"
+        "const serialRun = JSON.parse(process.argv[1]);\n"
+        "const outObj = {\n"
+        "  serial: formatTransportLabel(resolveRunTransport(serialRun, { transport: 'serial' }, serialRun.mode)),\n"
+        "  serialRunOnly: formatTransportLabel(resolveRunTransport(serialRun, null, 'live')),\n"
+        "  mock: formatTransportLabel(resolveRunTransport({ transport: 'mock' }, null, 'mock')),\n"
+        "  http: formatTransportLabel(resolveRunTransport({ transport: 'http' }, null, 'live')),\n"
+        "  unknown: formatTransportLabel(resolveRunTransport({}, null, 'live')),\n"
+        "};\n"
+        "console.log(JSON.stringify(outObj));\n"
+    )
+    proc = subprocess.run(
+        [node_exe, "-e", script, json.dumps(detail)],
+        cwd=ROOT / "dashboard",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    labels = json.loads(proc.stdout)
+
+    for key in ("serial", "serialRunOnly"):
+        label = labels[key]
+        assert "SERIAL" in label
+        assert "SerialPrinterClient" in label
+        assert "Moonraker" not in label
+        assert "HttpTransport" not in label
+
+    assert "MOCK" in labels["mock"] and "MockTransport" in labels["mock"]
+    assert "MOONRAKER" in labels["http"] and "HttpTransport" in labels["http"]
+    assert labels["unknown"] == "Not recorded"
+    assert "Moonraker" not in labels["unknown"]

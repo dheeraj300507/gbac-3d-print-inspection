@@ -171,6 +171,7 @@ def _runtime_provenance() -> dict[str, Any]:
     try:
         cfg = from_env()
         mode = cfg.mode
+        resolved_printer = cfg.resolved_printer
         planner_url = cfg.planner.base_url or cfg.llm_base_url
         planner_url_configured = bool(planner_url)
         planner_model = (
@@ -179,6 +180,15 @@ def _runtime_provenance() -> dict[str, Any]:
         verifier_tolerance_provisional = cfg.is_provisional_tolerance
         guard_threshold = cfg.guard_threshold
         envelope_path = cfg.envelope_path
+        transport: str | None = (
+            "serial"
+            if resolved_printer == "serial"
+            else (
+                "mock"
+                if resolved_printer == "mock" or mode in ("mock", "software_loop")
+                else ("http" if mode else None)
+            )
+        )
     except (ConfigError, OSError, ValueError):
         mode = None
         planner_url_configured = False
@@ -186,6 +196,7 @@ def _runtime_provenance() -> dict[str, Any]:
         verifier_tolerance_provisional = True
         guard_threshold = None
         envelope_path = Path("configs/envelope.json")
+        transport = None
 
     envelope_version: str | None = None
     envelope_status: str | None = None
@@ -202,11 +213,7 @@ def _runtime_provenance() -> dict[str, Any]:
         "mode": mode,
         "planner_url_configured": planner_url_configured,
         "planner_model": planner_model,
-        "transport": (
-            "mock"
-            if mode in ("mock", "software_loop")
-            else ("http" if mode else None)
-        ),
+        "transport": transport,
         "envelope_version": envelope_version,
         "envelope_status": envelope_status,
         "verifier_tolerance_provisional": verifier_tolerance_provisional,
