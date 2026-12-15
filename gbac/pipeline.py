@@ -228,6 +228,7 @@ class Pipeline:
                 port=config.serial_port,
                 baudrate=config.serial_baud,
                 timeout_s=config.endpoint.timeout_s,
+                boot_drain_s=config.serial_boot_drain_s,
                 park_x=config.park_x,
                 park_y=config.park_y,
                 park_z=config.park_z,

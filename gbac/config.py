@@ -159,6 +159,7 @@ class RunConfig:
     printer: str | None = None
     serial_port: str | None = None
     serial_baud: int = 250000
+    serial_boot_drain_s: float = 3.0
     first_capture_layer: int = 3
     park_x: float | None = None
     park_y: float | None = None
@@ -208,18 +209,16 @@ class RunConfig:
             )
         if self.serial_baud <= 0:
             raise ConfigError("serial_baud must be positive")
+        if self.serial_boot_drain_s < 0:
+            raise ConfigError("serial_boot_drain_s must be non-negative")
         if self.first_capture_layer < 1:
             raise ConfigError("first_capture_layer must be at least 1")
         if self.inspect_every_layers < 1:
             raise ConfigError("inspect_every_layers must be at least 1")
 
     @property
-    def park_coords(self) -> tuple[float, float, float] | None:
-        if (
-            self.park_x is not None
-            and self.park_y is not None
-            and self.park_z is not None
-        ):
+    def park_coords(self) -> tuple[float, float, float | None] | None:
+        if self.park_x is not None and self.park_y is not None:
             return (self.park_x, self.park_y, self.park_z)
         return None
 
@@ -362,7 +361,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
     printer = _env_opt(dotenv, "GBAC_PRINTER")
     serial_port = _env_opt(dotenv, "GBAC_SERIAL_PORT")
     serial_baud = _env_int(dotenv, "GBAC_SERIAL_BAUD", 250000)
-    first_capture_layer = _env_int(dotenv, "GBAC_FIRST_CAPTURE_LAYER", 3)
+    serial_boot_drain_s = _env_float(dotenv, "GBAC_SERIAL_BOOT_DRAIN_S", 3.0)
+    first_capture_layer = _env_int(dotenv, "GBAC_FIRST_CAPTURE_LAYER", 1)
     park_x_raw = _env_opt(dotenv, "GBAC_PARK_X")
     park_y_raw = _env_opt(dotenv, "GBAC_PARK_Y")
     park_z_raw = _env_opt(dotenv, "GBAC_PARK_Z")
@@ -406,6 +406,7 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         printer=printer,
         serial_port=serial_port,
         serial_baud=serial_baud,
+        serial_boot_drain_s=serial_boot_drain_s,
         first_capture_layer=first_capture_layer,
         park_x=park_x,
         park_y=park_y,
@@ -425,7 +426,7 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         gcode_path=gcode_path,
         runs_dir=_env_path(dotenv, "RUNS_DIR", "runs"),
         envelope_path=_env_path(dotenv, "ENVELOPE_FILE", "configs/envelope.json"),
-        inspect_every_layers=_env_int(dotenv, "INSPECT_EVERY_LAYERS", 5),
+        inspect_every_layers=_env_int(dotenv, "INSPECT_EVERY_LAYERS", 1),
         fix_delay_layers=_env_int(dotenv, "FIX_DELAY_LAYERS", 5),
         verify_tolerance=(
             parse_tolerance(tolerance)

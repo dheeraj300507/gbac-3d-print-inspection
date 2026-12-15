@@ -513,3 +513,143 @@ def test_invoke_callback_does_not_reinvoke_on_callback_value_error(
         runner.stream(gcode_path)
 
     assert len(calls) == 1
+
+
+def test_stream_runner_marks_serial_state_printing_only_while_streaming(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    gcode_path = tmp_path / "stream_state.gcode"
+    _write_layers_gcode(gcode_path, num_layers=3)
+
+    fake = FakeMarlinSerial()
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+    assert client.state().state == "unknown"
+
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=3,
+        inspect_every_layers=3,
+        fix_delay_layers=0,
+    )
+    states_during_stream: list[str] = []
+
+    def on_capture(layer: int) -> dict[str, object]:
+        states_during_stream.append(client.state().state)
+        return {"layer": layer}
+
+    runner = StreamRunner(client, cfg, capture_callback=on_capture)
+    runner.stream(gcode_path)
+
+    assert states_during_stream == ["printing"]
+    assert client.state().state == "unknown"
+
+    # Also resets back to unknown when streaming aborts with MoonrakerError.
+    fake.hooks["G1 X20 Y20 F3000"] = lambda _cmd, _idx: [b"Error:Thermal Runaway\n"]
+    with pytest.raises(MoonrakerError):
+        runner.stream(gcode_path)
+    assert client.state().state == "unknown"
+
+
+def test_stream_progress_lines_and_capture_window_markers_on_stderr(
+    tmp_path: Path, frames_dir: Path, repo_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gcode_path = tmp_path / "progress.gcode"
+    # Build 205 lines: 2 preamble lines + 3 layers (at lines 3, 53, 153) -> 3 layer changes
+    # plus 100-line milestones at lines 100 and 200 = 5 progress lines total.
+    lines = ["G90", "M83"]
+    lines.append(";LAYER_CHANGE")
+    lines.extend(["G1 X10 Y10 F3000"] * 49)
+    lines.append(";LAYER_CHANGE")
+    lines.extend(["G1 X20 Y20 F3000"] * 99)
+    lines.append(";LAYER_CHANGE")
+    lines.extend(["G1 X30 Y30 F3000"] * 52)
+    assert len(lines) == 205
+    gcode_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    fake = FakeMarlinSerial()
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=3,
+        inspect_every_layers=3,
+        fix_delay_layers=0,
+    )
+    capsys.readouterr()
+
+    runner = StreamRunner(client, cfg, capture_callback=lambda layer: {"layer": layer})
+    result = runner.stream(gcode_path)
+    assert result.lines_sent == 205
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err_lines = captured.err.splitlines()
+    progress_lines = [ln for ln in err_lines if ln.startswith("[stream] line ")]
+    assert len(progress_lines) == 5
+    assert progress_lines[0].startswith("[stream] line 3/205  layer 1  elapsed ")
+    assert progress_lines[1].startswith("[stream] line 53/205  layer 2  elapsed ")
+    assert progress_lines[2].startswith("[stream] line 100/205  layer 2  elapsed ")
+    assert progress_lines[3].startswith("[stream] line 153/205  layer 3  elapsed ")
+    assert progress_lines[4].startswith("[stream] line 200/205  layer 3  elapsed ")
+    assert "[stream] capture at layer 3" in err_lines
+    assert any(ln.startswith("[stream] capture closed at layer 3 ") for ln in err_lines)
+
+
+def test_stream_abort_emits_abort_record_to_stderr_and_cli(
+    tmp_path: Path,
+    frames_dir: Path,
+    repo_root: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gbac import cli
+
+    gcode_path = tmp_path / "abort.gcode"
+    _write_layers_gcode(gcode_path, num_layers=3)
+
+    fake = FakeMarlinSerial()
+    fake.hooks["G1 X20 Y20 F3000"] = lambda _cmd, _idx: [
+        b"Error:Heating failed, system stopped!\n"
+    ]
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+    cfg = _make_serial_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        first_capture_layer=3,
+        inspect_every_layers=3,
+        fix_delay_layers=0,
+    )
+    capsys.readouterr()
+
+    runner = StreamRunner(client, cfg, capture_callback=None)
+    with pytest.raises(MoonrakerError) as exc_info:
+        runner.stream(gcode_path)
+
+    err = capsys.readouterr().err
+    assert "[stream] abort:" in err
+    assert f"lines_sent={runner.abort_record.lines_sent}" in err
+    assert "layer=2" in err
+    assert "Heating failed, system stopped!" in err
+
+    # Also verify CLI prints abort detail on MoonrakerError carrying StreamAbort fields.
+    def _raise_abort(*_args, **_kwargs):
+        raise exc_info.value
+
+    monkeypatch.setattr(cli, "apply_args", lambda c, _a: c)
+    monkeypatch.setattr(cli, "from_env", lambda: cfg)
+    monkeypatch.setattr(cli.Pipeline, "build", staticmethod(_raise_abort))
+    rc = cli.main(["--gcode", str(gcode_path)])
+    assert rc == 1
+    cli_err = capsys.readouterr().err
+    assert "stopped:" in cli_err
+    assert "abort detail:" in cli_err
+    assert f"lines_sent={runner.abort_record.lines_sent}" in cli_err
+    assert "layer=2" in cli_err
+    assert "Heating failed, system stopped!" in cli_err

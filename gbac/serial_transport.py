@@ -145,6 +145,7 @@ class SerialPrinterClient:
         self._port: Any = None
         self._is_open = False
         self._is_paused = False
+        self._is_streaming = False
         self._current_layer: int | None = None
         self._speed_factor = 1.0
         self._next_line_num = 1
@@ -163,6 +164,14 @@ class SerialPrinterClient:
         return self._is_paused
 
     @property
+    def is_streaming(self) -> bool:
+        return self._is_streaming
+
+    def set_streaming(self, active: bool) -> None:
+        with self._lock:
+            self._is_streaming = bool(active)
+
+    @property
     def current_layer(self) -> int | None:
         return self._current_layer
 
@@ -175,12 +184,8 @@ class SerialPrinterClient:
         return self._last_m400_done_at
 
     @property
-    def park_coords(self) -> tuple[float, float, float] | None:
-        if (
-            self.park_x is not None
-            and self.park_y is not None
-            and self.park_z is not None
-        ):
+    def park_coords(self) -> tuple[float, float, float | None] | None:
+        if self.park_x is not None and self.park_y is not None:
             return (self.park_x, self.park_y, self.park_z)
         return None
 
@@ -239,7 +244,7 @@ class SerialPrinterClient:
                 time.sleep(0.02)
 
     def open(self) -> None:
-        """Open the serial port and run startup verification: M85 S0, M221 S100, G90, M221, M114."""
+        """Open the serial port and run startup verification: M301, M85 S0, M221 S100, G90, M221, M114."""
         with self._lock:
             if self._is_open:
                 return
@@ -247,6 +252,8 @@ class SerialPrinterClient:
                 self._port = self._create_port()
                 self._drain_boot_banner()
                 self._is_open = True
+                # Restore tuned hotend PID in RAM after CH340 DTR reset before any other command.
+                self._send_line("M301 P32.37 I3.21 D81.54")
                 # M85 S0 is sent ONLY here on session open.
                 self._send_line("M85 S0")
                 self._send_line("M221 S100")
@@ -456,8 +463,14 @@ class SerialPrinterClient:
                         kind="readback_failed",
                     ) from exc
                 raise
+            if self._is_paused:
+                reported_state = "paused"
+            elif self._is_streaming:
+                reported_state = "printing"
+            else:
+                reported_state = "unknown"
             return PrinterState(
-                state="paused" if self._is_paused else "printing",
+                state=reported_state,
                 current_layer=self._current_layer,
                 total_layer=None,
                 print_duration=None,
@@ -554,7 +567,7 @@ class SerialPrinterClient:
             return "\n".join(drained)
 
     def park_and_settle(
-        self, park_xyz: tuple[float, float, float] | None = None
+        self, park_xyz: tuple[float, float, float | None] | None = None
     ) -> tuple[float, float, float]:
         """Park (if configured), sync motion, settle 500 ms, and read M114."""
         with self._lock:
@@ -562,9 +575,12 @@ class SerialPrinterClient:
             coords = park_xyz if park_xyz is not None else self.park_coords
             if coords is not None:
                 self._send_line("G90")
-                self._send_line(
-                    f"G1 X{coords[0]:g} Y{coords[1]:g} Z{coords[2]:g} F3000"
-                )
+                if len(coords) >= 3 and coords[2] is not None:
+                    self._send_line(
+                        f"G1 X{coords[0]:g} Y{coords[1]:g} Z{coords[2]:g} F3000"
+                    )
+                else:
+                    self._send_line(f"G1 X{coords[0]:g} Y{coords[1]:g} F3000")
             self._send_line("M400")
             self._last_m400_done_at = time.monotonic()
             self._send_line("G4 P500")

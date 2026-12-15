@@ -103,6 +103,19 @@ def main(argv: list[str] | None = None) -> int:
         summary = pipeline.run(args.max_layer)
     except (ConfigError, MoonrakerError, FrameMissing) as exc:
         print(f"stopped: {exc}", file=sys.stderr)
+        detail = getattr(exc, "execution_result", None)
+        if (
+            isinstance(detail, dict)
+            and "lines_sent" in detail
+            and "layer" in detail
+        ):
+            print(
+                f"abort detail: lines_sent={detail.get('lines_sent')} "
+                f"layer={detail.get('layer')} "
+                f"last_reply={detail.get('last_reply')!r} "
+                f"error={detail.get('error')!r}",
+                file=sys.stderr,
+            )
         return 1
     print(json.dumps(summary, indent=2, default=str))
     return 0

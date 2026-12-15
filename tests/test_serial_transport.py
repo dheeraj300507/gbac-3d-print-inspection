@@ -235,7 +235,14 @@ def test_open_sequence_and_m85_only_on_open() -> None:
     fake = FakeMarlinSerial()
     client = SerialPrinterClient("COM8", serial_port=fake)
     client.open()
-    assert fake.written[:5] == ["M85 S0", "M221 S100", "G90", "M221", "M114"]
+    assert fake.written[:6] == [
+        "M301 P32.37 I3.21 D81.54",
+        "M85 S0",
+        "M221 S100",
+        "G90",
+        "M221",
+        "M114",
+    ]
 
     client.gcode_script("G90\nG1 X10 Y20 F3000")
     client.state()
@@ -302,11 +309,11 @@ def test_busy_lines_wait_until_ok() -> None:
 
 def test_resend_recovers_from_line_n() -> None:
     fake = FakeMarlinSerial()
-    # open() uses lines 1..5 (M85 S0, M221 S100, G90, M221, M114).
-    # First gcode line "G1 X10 F3000" is line 6, second "G1 X20 F3000" is line 7.
+    # open() uses lines 1..6 (M301, M85 S0, M221 S100, G90, M221, M114).
+    # First gcode line "G1 X10 F3000" is line 7, second "G1 X20 F3000" is line 8.
     def hook(_cmd: str, idx: int) -> list[bytes] | None:
         if idx == 1:
-            return [b"Resend: 6\n", b"ok\n"]
+            return [b"Resend: 7\n", b"ok\n"]
         return None
 
     fake.hooks["G1 X20 F3000"] = hook
@@ -564,3 +571,69 @@ def test_unknown_command_raises_http_error() -> None:
     assert exc_info.value.kind == "http_error"
     assert "echo:Unknown command" in str(exc_info.value)
     assert "M420" in str(exc_info.value)
+
+
+def test_serial_boot_drain_config_and_pipeline_wiring(
+    tmp_path: Path, frames_dir: Path, repo_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GBAC_SERIAL_BOOT_DRAIN_S", raising=False)
+    default_cfg = from_env(None)
+    assert default_cfg.serial_boot_drain_s == pytest.approx(3.0)
+
+    monkeypatch.setenv("GBAC_MODE", "dryrun")
+    monkeypatch.setenv("GBAC_PRINTER", "serial")
+    monkeypatch.setenv("GBAC_SERIAL_PORT", "COM8")
+    monkeypatch.setenv("GBAC_SERIAL_BOOT_DRAIN_S", "0.05")
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("JOB_FILE", str(repo_root / "configs" / "job.example.json"))
+    monkeypatch.setenv("ENVELOPE_FILE", str(repo_root / "configs" / "envelope.json"))
+    monkeypatch.setenv("RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("FRAMES_DIR", str(frames_dir))
+    cfg = from_env(env_file=None)
+    assert cfg.serial_boot_drain_s == pytest.approx(0.05)
+
+    pipe = Pipeline.build(cfg, run_id="run_boot_drain")
+    assert isinstance(pipe.client, SerialPrinterClient)
+    assert pipe.client.boot_drain_s == pytest.approx(0.05)
+
+    fake = FakeMarlinSerial()
+    fake._rx.append(b"start\n")
+    fake._rx.append(b"Marlin 2.0.9.7\n")
+    pipe.client._injected_port = fake
+    pipe.client.open()
+    assert fake.in_waiting == 0
+    assert fake.written[:6] == [
+        "M301 P32.37 I3.21 D81.54",
+        "M85 S0",
+        "M221 S100",
+        "G90",
+        "M221",
+        "M114",
+    ]
+
+    with pytest.raises(ConfigError):
+        RunConfig(mode="mock", serial_boot_drain_s=-0.5)
+
+
+def test_serial_state_reports_unknown_when_idle_and_paused_when_paused() -> None:
+    fake = FakeMarlinSerial()
+    fake.hotend_temp = 25.0
+    fake.hotend_target = 0.0
+    fake.bed_temp = 24.5
+    fake.bed_target = 0.0
+    client = SerialPrinterClient("COM8", serial_port=fake)
+    client.open()
+
+    idle_st = client.state()
+    assert idle_st.state == "unknown"
+    assert idle_st.is_paused is False
+
+    client.pause()
+    paused_st = client.state()
+    assert paused_st.state == "paused"
+    assert paused_st.is_paused is True
+
+    client.resume()
+    resumed_st = client.state()
+    assert resumed_st.state == "unknown"
+    assert resumed_st.is_paused is False

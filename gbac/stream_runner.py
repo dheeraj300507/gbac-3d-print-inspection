@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -62,6 +63,13 @@ def _should_stop_streaming(frame_result: Mapping[str, Any]) -> bool:
 def _is_layer_marker(line: str) -> bool:
     stripped = line.strip()
     return bool(_LAYER_CHANGE_RE.match(stripped) or _CURA_LAYER_RE.match(stripped))
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
 
 
 def _invoke_callback(
@@ -202,6 +210,7 @@ class StreamRunner:
         lines_sent: int,
         callback: Callable[..., Any],
     ) -> CaptureRecord:
+        print(f"[stream] capture at layer {layer}", file=sys.stderr, flush=True)
         park_coords = self.config.park_coords
         if park_coords is None:
             park_coords = getattr(self.client, "park_coords", None)
@@ -281,6 +290,11 @@ class StreamRunner:
             frame=frame_result,
         )
         self.captures.append(record)
+        print(
+            f"[stream] capture closed at layer {layer} ({settle_ms_actual} ms)",
+            file=sys.stderr,
+            flush=True,
+        )
         return record
 
     def stream(
@@ -299,6 +313,10 @@ class StreamRunner:
             else self.capture_callback
         )
 
+        with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
+            total_lines = sum(1 for _ in handle)
+
+        started_at = time.monotonic()
         lines_sent = 0
         current_layer = 0
         saw_gcode_in_layer = True
@@ -308,6 +326,8 @@ class StreamRunner:
         self._stop_requested = False
 
         is_serial = self.config.resolved_printer == "serial"
+        if hasattr(self.client, "set_streaming"):
+            self.client.set_streaming(True)
         try:
             with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
                 for raw_line in handle:
@@ -327,6 +347,14 @@ class StreamRunner:
                         saw_gcode_in_layer = True
                     self.client.gcode_script(line)
                     lines_sent += 1
+                    if is_new_layer or (lines_sent % 100 == 0):
+                        elapsed = _format_elapsed(time.monotonic() - started_at)
+                        print(
+                            f"[stream] line {lines_sent}/{total_lines}  "
+                            f"layer {current_layer}  elapsed {elapsed}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                     if (
                         is_new_layer
                         and callback is not None
@@ -346,9 +374,20 @@ class StreamRunner:
                 last_reply=last_reply,
                 error=str(exc),
             )
+            print(
+                f"[stream] abort: lines_sent={self.abort_record.lines_sent} "
+                f"layer={self.abort_record.layer} "
+                f"last_reply={self.abort_record.last_reply!r} "
+                f"error={self.abort_record.error!r}",
+                file=sys.stderr,
+                flush=True,
+            )
             if exc.execution_result is None:
                 exc.execution_result = self.abort_record.to_dict()
             raise
+        finally:
+            if hasattr(self.client, "set_streaming"):
+                self.client.set_streaming(False)
 
         return StreamResult(
             lines_sent=lines_sent,
