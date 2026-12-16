@@ -58,7 +58,13 @@ def apply_args(config, args: argparse.Namespace):
             raise ConfigError(
                 f"cannot combine --software-loop with --mode {args.mode!r}"
             )
-        config = replace(config, mode="software_loop", software_loop=True)
+        config = replace(
+            config,
+            mode="software_loop",
+            software_loop=True,
+            printer="mock",
+            camera=replace(config.camera, top_url=None, front_url=None),
+        )
     elif args.mode:
         config = config.with_mode(args.mode)
     if config.mode == "software_loop" and not config.software_loop:

@@ -225,9 +225,11 @@ class RunConfig:
     @property
     def resolved_printer(self) -> str:
         """Selected printer backend, defaulting to today's mode-based behaviour."""
+        if self.mode in ("mock", "software_loop"):
+            return "mock"
         if self.printer is not None:
             return self.printer
-        return "mock" if self.mode in ("mock", "software_loop") else "moonraker"
+        return "moonraker"
 
     @property
     def withhold_writes(self) -> bool:
@@ -359,6 +361,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
     job = Job.load(job_path) if job_path.exists() else RunConfig().job
     mode = _lookup(dotenv, "GBAC_MODE", "mock") or "mock"
     printer = _env_opt(dotenv, "GBAC_PRINTER")
+    if "GBAC_MODE" in os.environ and "GBAC_PRINTER" not in os.environ:
+        printer = None
     serial_port = _env_opt(dotenv, "GBAC_SERIAL_PORT")
     serial_baud = _env_int(dotenv, "GBAC_SERIAL_BAUD", 250000)
     serial_boot_drain_s = _env_float(dotenv, "GBAC_SERIAL_BOOT_DRAIN_S", 3.0)
@@ -426,7 +430,7 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         gcode_path=gcode_path,
         runs_dir=_env_path(dotenv, "RUNS_DIR", "runs"),
         envelope_path=_env_path(dotenv, "ENVELOPE_FILE", "configs/envelope.json"),
-        inspect_every_layers=_env_int(dotenv, "INSPECT_EVERY_LAYERS", 1),
+        inspect_every_layers=_env_int(dotenv, "INSPECT_EVERY_LAYERS", 5),
         fix_delay_layers=_env_int(dotenv, "FIX_DELAY_LAYERS", 5),
         verify_tolerance=(
             parse_tolerance(tolerance)
