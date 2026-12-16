@@ -1,41 +1,41 @@
 /*
- * Phase 9 Visual System Tokens
- * Palette: Warm Black & Copper/Amber Workbench
- * Strictly zero gradients, zero shadows, zero rounded corners, zero cold greys.
+ * GBAC Closed-Loop Workstation Tokens
+ * Dark industrial telemetry slate palette matching reference workstation UI.
  */
 
 :root {
   color-scheme: dark;
 
-  /* Surfaces & Hairlines */
-  --bg-base: #070503;
-  --bg-raised: #0e0b08;
-  --bg-overlay: rgba(14, 11, 8, 0.94);
-  --hairline: rgba(255, 255, 255, 0.07);
-  --hairline-strong: rgba(255, 255, 255, 0.14);
+  /* Surfaces & Borders */
+  --bg-canvas: #0b1016;
+  --bg-panel: #111821;
+  --bg-card: #151e29;
+  --bg-terminal: #090e14;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.26);
 
   /* Text Hierarchy */
-  --text-primary: #e8e2d9;
-  --text-secondary: #9a9186;
+  --text-primary: #edf2f7;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
 
-  /* Interactive Accent — ONLY for touchable UI (active layer, tabs, Play, focus, links) */
-  --accent: #ffb454;
-  --accent-dim: rgba(255, 180, 84, 0.14);
-  --accent-on: #070503;
+  /* Semantic Accents */
+  --accent-cyan: #38bdf8;
+  --accent-cyan-dim: rgba(56, 189, 248, 0.12);
+  --accent-emerald: #34d399;
+  --accent-emerald-dim: rgba(52, 211, 153, 0.12);
+  --accent-coral: #f87171;
+  --accent-coral-dim: rgba(248, 113, 113, 0.14);
+  --accent-amber: #fbbf24;
+  --accent-amber-dim: rgba(251, 191, 36, 0.12);
+  --accent-violet: #a78bfa;
+  --accent-violet-dim: rgba(167, 139, 250, 0.12);
 
-  /* Outcome Verdicts ONLY — Amber is never used as a verdict */
-  --verdict-better: #7fd18c;
-  --verdict-better-dim: rgba(127, 209, 140, 0.1);
-  --verdict-inconclusive: #8a8580;
-  --verdict-inconclusive-dim: rgba(138, 133, 128, 0.1);
-  --verdict-worse: #e2685c;
-  --verdict-worse-dim: rgba(226, 104, 92, 0.1);
+  /* Typography */
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  /* Three Typefaces on Strict Duty Rosters */
-  --font-structure: "Satoshi", "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Departure Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  --font-human: "Shantell Sans", cursive;
-
-  /* Radii — Sharp printed/editorial workbench, zero rounded cards */
-  --radius-none: 0px;
+  /* Scrollbars */
+  --scrollbar-thumb: #334155;
+  --scrollbar-track: #0b1016;
 }

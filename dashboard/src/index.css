@@ -1,57 +1,157 @@
 @import "tailwindcss";
 
-* {
-  border-radius: var(--radius-none) !important;
-  box-shadow: none !important;
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    touch-action: manipulation;
+  }
+
+  @media (pointer: fine) {
+    html {
+      overscroll-behavior: none;
+    }
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-tap-highlight-color: rgba(56, 189, 248, 0.18);
+  }
+
+  select {
+    background-color: var(--bg-card);
+    color: var(--text-primary);
+  }
+
+  select option {
+    background-color: var(--bg-panel);
+    color: var(--text-primary);
+  }
 }
 
-body {
-  margin: 0;
-  background-color: var(--bg-base);
-  color: var(--text-primary);
-  font-family: var(--font-structure);
-}
-
-/* Typeface Duty Rosters */
-.font-structure {
-  font-family: var(--font-structure);
-}
-
-.font-mono-duty {
+.font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-.font-human {
-  font-family: var(--font-human);
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-/* Strict Amber Focus Ring for Touchable Elements Only */
+/* Visible keyboard focus without relying on unstyled outline removal */
 button:focus-visible,
 select:focus-visible,
 a:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-cyan);
   outline-offset: 2px;
 }
 
-/* Slow deterministic Hero G-code Toolpath Drift */
-@keyframes gbac-toolpath-drift {
-  0% {
-    transform: translate3d(0px, 0px, 0);
+/* Native modal dialog containment (Modern Web Guidance) */
+dialog.gbac-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  max-width: min(1120px, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  width: 100%;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background-color: var(--bg-panel);
+  color: var(--text-primary);
+  padding: 0;
+}
+
+dialog.gbac-dialog::backdrop {
+  background-color: rgba(5, 8, 13, 0.78);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Custom themed scrollbar for terminal & tables */
+.gbac-scroller {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .gbac-scroller {
+    scrollbar-width: auto;
   }
-  100% {
-    transform: translate3d(14px, -10px, 0);
+  .gbac-scroller::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .gbac-scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+  }
+  .gbac-scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
   }
 }
 
-.hero-toolpath-drift {
-  animation: gbac-toolpath-drift 42s linear infinite alternate;
+/* Responsive container-driven table inside "View all layer report" modal */
+.gbac-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(65vh, 620px);
+  container-type: inline-size;
+}
+
+.gbac-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+}
+
+.gbac-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: var(--bg-card);
+}
+
+@container (width < 680px) {
+  .gbac-table,
+  .gbac-table thead,
+  .gbac-table tbody,
+  .gbac-table tr,
+  .gbac-table th,
+  .gbac-table td {
+    display: block;
+  }
+
+  .gbac-table thead {
+    display: none;
+  }
+
+  .gbac-table tbody tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background-color: var(--bg-card);
+    padding: 0.5rem 0.75rem;
+  }
+
+  .gbac-table td::before {
+    content: attr(data-label) ": ";
+    color: var(--text-muted);
+    font-weight: 500;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hero-toolpath-drift {
-    animation: none !important;
-    transform: none !important;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

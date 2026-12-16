@@ -258,6 +258,13 @@ def test_list_runs_and_run_detail_preserve_missing_fields(tmp_path: Path) -> Non
     assert layer25["verifier"]["score"] is None
     assert layer25["printer_state"] is None
 
+    assert len(detail["logs"]) == 9
+    assert detail["logs"][0]["tag"] == "CAM"
+    assert detail["logs"][1]["tag"] == "VLM"
+    assert detail["logs"][5]["tag"] == "CMD"
+    assert "M221 S105" in detail["logs"][5]["message"]
+    assert detail["logs"][-1]["tag"] == "INFO"
+
 
 def test_rasterizer_pipeline_writes_byte_identical_png_for_vision_and_api(
     tmp_path: Path,

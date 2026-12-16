@@ -474,6 +474,17 @@ function adaptApiRun(detail) {
             region: item.vision.region ?? null,
             severity: item.vision.severity ?? null,
             confidence: item.vision.confidence ?? null,
+            assessable:
+              report.assessable !== undefined ? report.assessable : null,
+            location: report.location ?? null,
+            evidence: Array.isArray(report.evidence) ? report.evidence : [],
+            hypotheses: Array.isArray(report.hypotheses)
+              ? report.hypotheses
+              : [],
+            temporal: report.temporal ?? null,
+            image_limits: Array.isArray(report.image_limits)
+              ? report.image_limits
+              : [],
             summary: report.summary ?? null,
           }
         : null,
@@ -481,6 +492,7 @@ function adaptApiRun(detail) {
       guard: item.guard ?? null,
       plan: item.plan ?? null,
       command_sent: item.command_sent ?? null,
+      execution: item.execution ?? null,
       verifier: item.verifier
         ? {
             ...item.verifier,
@@ -495,6 +507,9 @@ function adaptApiRun(detail) {
           }
         : null,
       printer_state: item.printer_state ?? null,
+      decision: item.decision ?? null,
+      human_flag: item.human_flag ?? null,
+      ground_truth: item.ground_truth ?? null,
       geometry: {
         synthetic: false,
         part_size_mm: null,
@@ -536,6 +551,7 @@ function adaptApiRun(detail) {
       layer_height_mm: null,
     },
     layers: adaptedLayers,
+    logs: Array.isArray(detail.logs) ? detail.logs : [],
   };
 }
 
