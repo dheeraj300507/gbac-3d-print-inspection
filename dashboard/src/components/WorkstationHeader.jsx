@@ -131,7 +131,7 @@ export function WorkstationHeader({
               <div className="relative flex h-4 w-full items-center rounded-full focus-within:ring-2 focus-within:ring-sky-400 focus-within:ring-offset-2 focus-within:ring-offset-[var(--bg-panel)]">
                 <div
                   aria-hidden="true"
-                  className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800"
+                  className="h-1.5 w-full overflow-hidden rounded-full bg-[#1f1f24]"
                 >
                   <div
                     className="h-full rounded-full bg-sky-400 transition-[width] duration-200"

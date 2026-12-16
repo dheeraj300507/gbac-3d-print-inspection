@@ -388,7 +388,7 @@ export function LayerDetailsPanel({
               e.preventDefault();
               onOpenReportPage();
             }}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-4 py-2.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:border-sky-400/60 hover:bg-slate-800/80"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-4 py-2.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:border-sky-400/60 hover:bg-[#1f1f24]"
           >
             View all layer report
             <ArrowRight aria-hidden="true" className="h-4 w-4" />

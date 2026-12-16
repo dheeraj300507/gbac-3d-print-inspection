@@ -1,23 +1,24 @@
 /*
  * GBAC Closed-Loop Workstation Tokens
- * Dark industrial telemetry slate palette matching reference workstation UI.
+ * Terminal / VS Code pure dark palette (#010409, #0d1117, #111114, #070708, #1f1f24)
  */
 
 :root {
   color-scheme: dark;
 
   /* Surfaces & Borders */
-  --bg-canvas: #0b1016;
-  --bg-panel: #111821;
-  --bg-card: #151e29;
-  --bg-terminal: #090e14;
-  --border-subtle: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.26);
+  --bg-canvas: #010409;
+  --bg-panel: #0d1117;
+  --bg-card: #111114;
+  --bg-terminal: #070708;
+  --bg-elevated: #1f1f24;
+  --border-subtle: #1f1f24;
+  --border-strong: #2d2d35;
 
   /* Text Hierarchy */
-  --text-primary: #edf2f7;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-primary: #f0f3f6;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
 
   /* Semantic Accents */
   --accent-cyan: #38bdf8;
@@ -36,6 +37,6 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
   /* Scrollbars */
-  --scrollbar-thumb: #334155;
-  --scrollbar-track: #0b1016;
+  --scrollbar-thumb: #343942;
+  --scrollbar-track: #070708;
 }

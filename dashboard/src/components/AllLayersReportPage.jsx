@@ -416,7 +416,7 @@ export function AllLayersReportPage({
             e.preventDefault();
             onBackToWorkstation();
           }}
-          className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-sky-400/60 hover:bg-slate-800/80"
+          className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-sky-400/60 hover:bg-[#1f1f24]"
         >
           <ArrowLeft aria-hidden="true" className="h-4 w-4" />
           Back to Workstation
