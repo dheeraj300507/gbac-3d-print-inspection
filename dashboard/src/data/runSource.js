@@ -544,6 +544,8 @@ function adaptApiRun(detail) {
     summary: detail.summary ?? null,
     runtime: detail.runtime ?? null,
     final_outcome: detail.final_outcome ?? null,
+    corrupt_lines: detail.corrupt_lines ?? 0,
+    audit_truncated: Boolean(detail.audit_truncated),
     printer_specs: {
       name: "Recorded Run",
       bed_mm: [225, 225, 265],
@@ -555,7 +557,10 @@ function adaptApiRun(detail) {
   };
 }
 
-export async function loadDashboardSnapshot(requestedRunId = null) {
+export async function loadDashboardSnapshot(
+  requestedRunId = null,
+  { includeAccuracy = true } = {}
+) {
   if (USE_FAKE_DATA) {
     return {
       isSynthetic: true,
@@ -580,10 +585,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
     };
   }
 
-  const [runsRes, accRes] = await Promise.all([
-    fetch("/api/runs"),
-    fetch("/api/accuracy"),
-  ]);
+  const runsRes = await fetch("/api/runs");
   if (!runsRes.ok) {
     throw new Error(`/api/runs returned HTTP ${runsRes.status}`);
   }
@@ -591,9 +593,13 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
   const runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
   const runtime = runsPayload.runtime ?? null;
 
-  const accuracy = accRes.ok
-    ? await accRes.json()
-    : { has_ground_truth: false, runs_total: runs.length, runs_with_ground_truth: 0, classes: [] };
+  let accuracy = null;
+  if (includeAccuracy) {
+    const accRes = await fetch("/api/accuracy");
+    accuracy = accRes.ok
+      ? await accRes.json()
+      : { has_ground_truth: false, runs_total: runs.length, runs_with_ground_truth: 0, classes: [] };
+  }
 
   let targetRunId = requestedRunId;
   if (!targetRunId || !runs.some((r) => r.run_id === targetRunId)) {

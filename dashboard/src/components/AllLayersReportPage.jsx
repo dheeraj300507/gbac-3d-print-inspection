@@ -1,22 +1,16 @@
 import { ArrowLeft, Eye, Sparkles } from "lucide-react";
-import { formatFixed1, formatFixed3, formatTimestamp } from "../lib/format";
+import {
+  classifyVisionStatus,
+  formatFixed1,
+  formatFixed3,
+  formatRecommendation,
+  formatTimestamp,
+  recommendationTone,
+} from "../lib/format";
 import { cn } from "../lib/utils";
+import { AccuracyChart } from "./bklit/AccuracyChart";
 
-function formatRecommendation(decision, plan, verifier) {
-  if (verifier?.verdict && verifier.verdict !== "better") {
-    return `ROLLBACK & HUMAN REVIEW (${verifier.verdict})`;
-  }
-  const next = decision?.next ?? plan?.decision ?? null;
-  if (next === "resume") return "CONTINUE PRINT";
-  if (next === "plan") return "APPLY BOUNDED FIX";
-  if (next === "wait") return "OBSERVE NEXT CHECKPOINT";
-  if (next === "escalate_human" || next === "human_flag") return "ESCALATE TO HUMAN";
-  if (next === "cancel" || next === "stop") return "HALT & CANCEL PRINT";
-  if (next) return String(next).replace(/_/g, " ").toUpperCase();
-  return "NOT RECORDED";
-}
-
-function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
+function LayerReportCard({ run, layerData, index, onNavigateToLayer, transport }) {
   const vision = layerData?.vision ?? null;
   const gate = layerData?.gate ?? null;
   const guard = layerData?.guard ?? null;
@@ -27,7 +21,11 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
   const frame = layerData?.frame ?? null;
   const printer = layerData?.printer_state ?? null;
 
-  const hasDefect = vision?.defect_class && vision.defect_class !== "clean";
+  const visionStatus = classifyVisionStatus(vision, gate);
+  const recLabel = formatRecommendation(decision, plan, verifier, execution);
+  const recTone = recommendationTone(decision, plan, verifier);
+  const readbackCheck = execution?.readback_check ?? null;
+
   const sentCommands =
     execution?.sent?.length > 0
       ? execution.sent
@@ -55,6 +53,7 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
   const zHeight = Array.isArray(printer?.position)
     ? formatFixed3(printer.position[2])
     : null;
+  const isSerialPrimary = transport === "serial" || fanPct === null;
 
   const layerHref = `/?run=${encodeURIComponent(run.run_id)}&layer=${encodeURIComponent(layerData.layer)}`;
 
@@ -77,18 +76,17 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
             translate="no"
             className={cn(
               "font-mono-tabular inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium",
-              vision?.defect_class === "clean"
+              visionStatus.isPass
                 ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
-                : hasDefect
-                  ? "border-rose-500/35 bg-rose-500/12 text-rose-300"
-                  : "border-slate-600/45 bg-slate-800/50 text-slate-300"
+                : visionStatus.kind === "parse_failed" ||
+                    visionStatus.kind === "unassessable"
+                  ? "border-amber-500/35 bg-amber-500/12 text-amber-300"
+                  : visionStatus.isFail
+                    ? "border-rose-500/35 bg-rose-500/12 text-rose-300"
+                    : "border-slate-600/45 bg-[#1f1f24] text-slate-300"
             )}
           >
-            {vision
-              ? hasDefect
-                ? `${vision.defect_class} (${vision.severity ?? "unknown"})`
-                : "PASS · clean"
-              : "No vision result"}
+            {visionStatus.badgeText}
           </span>
 
           <span className="font-mono-tabular text-[12px] text-[var(--text-muted)]">
@@ -141,7 +139,10 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
 
           <div className="text-[12.5px] leading-relaxed text-[var(--text-primary)] [overflow-wrap:anywhere]">
             <span className="font-medium text-[var(--text-secondary)]">Summary: </span>
-            {vision?.summary ?? "No vision summary recorded for this layer."}
+            {vision?.summary ??
+              (vision?.parse_ok === false
+                ? vision.error ?? "Vision output failed schema/JSON parse."
+                : "No vision summary recorded for this layer.")}
           </div>
 
           <div>
@@ -153,11 +154,29 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
               className="font-mono-tabular rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-terminal)] px-3 py-2 text-[11.5px] leading-relaxed text-slate-300"
             >
               {sentCommands.length > 0 ? (
-                sentCommands.map((cmd, idx) => (
-                  <div key={`${cmd}-${idx}`} className="text-amber-300">
-                    {cmd};
-                  </div>
-                ))
+                <>
+                  {sentCommands.map((cmd, idx) => (
+                    <div key={`${cmd}-${idx}`} className="text-amber-300">
+                      {cmd};
+                    </div>
+                  ))}
+                  {readbackCheck?.status === "verified" && (
+                    <div className="mt-1 text-[10.5px] text-emerald-300">
+                      Readback verified
+                      {readbackCheck.layer ? ` (L${readbackCheck.layer})` : ""}
+                    </div>
+                  )}
+                  {readbackCheck?.status === "mismatch" && (
+                    <div className="mt-1 text-[10.5px] text-rose-300">
+                      Mismatch: {(readbackCheck.mismatches ?? []).join("; ")}
+                    </div>
+                  )}
+                  {readbackCheck?.status === "not_recorded" && (
+                    <div className="mt-1 text-[10.5px] text-amber-300">
+                      Post-send readback not recorded
+                    </div>
+                  )}
+                </>
               ) : withheldCommands.length > 0 ? (
                 withheldCommands.map((cmd, idx) => (
                   <div key={`${cmd}-${idx}`} className="text-sky-300">
@@ -208,11 +227,13 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
                   <span className="font-medium text-[var(--text-primary)]">
                     • Assessable:
                   </span>{" "}
-                  {vision.assessable === true
-                    ? "Yes"
-                    : vision.assessable === false
-                      ? "No"
-                      : "Not recorded"}
+                  {vision.parse_ok === false
+                    ? "No (parse failed)"
+                    : vision.assessable === true
+                      ? "Yes"
+                      : vision.assessable === false
+                        ? "No"
+                        : "Not recorded"}
                   {" · "}
                   <span className="font-medium text-[var(--text-primary)]">Region:</span>{" "}
                   <span translate="no" className="font-mono-tabular">
@@ -312,12 +333,16 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
                 translate="no"
                 className={cn(
                   "font-mono-tabular",
-                  verifier?.verdict && verifier.verdict !== "better"
+                  recTone === "escalate"
                     ? "text-rose-300"
-                    : "text-emerald-300"
+                    : recTone === "action"
+                      ? "text-amber-300"
+                      : recTone === "ok"
+                        ? "text-emerald-300"
+                        : "text-[var(--text-secondary)]"
                 )}
               >
-                {formatRecommendation(decision, plan, verifier)}
+                {recLabel}
               </span>
             </div>
           </div>
@@ -353,16 +378,40 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2.5">
               <div className="text-[11px] text-[var(--text-secondary)]">Flow Factor</div>
               <div className="font-mono-tabular mt-0.5 text-[15px] font-semibold text-emerald-400">
-                {flowPct !== null ? `${flowPct}%` : "Not recorded"}
+                {readbackCheck?.observed?.flow_pct !== undefined
+                  ? flowPct !== null && Number(flowPct) !== readbackCheck.observed.flow_pct
+                    ? `${flowPct}% → ${formatFixed1(readbackCheck.observed.flow_pct)}%`
+                    : `${formatFixed1(readbackCheck.observed.flow_pct)}%`
+                  : readbackCheck?.commanded?.flow_pct !== undefined && flowPct !== null
+                    ? `${flowPct}% → ${formatFixed1(readbackCheck.commanded.flow_pct)}%`
+                    : flowPct !== null
+                      ? `${flowPct}%`
+                      : "Not recorded"}
               </div>
+              {sentCommands.length > 0 && (
+                <div className="font-mono-tabular mt-0.5 text-[10px] text-amber-300">
+                  {readbackCheck?.observed?.flow_pct !== undefined
+                    ? `Verified L${readbackCheck.layer} readback`
+                    : "Pre-fix snapshot"}
+                </div>
+              )}
             </div>
 
-            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2.5">
-              <div className="text-[11px] text-[var(--text-secondary)]">Fan Speed</div>
-              <div className="font-mono-tabular mt-0.5 text-[15px] font-semibold text-[var(--text-primary)]">
-                {fanPct !== null ? `${fanPct}%` : "Not recorded"}
+            {isSerialPrimary ? (
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2.5">
+                <div className="text-[11px] text-[var(--text-secondary)]">Printer State</div>
+                <div className="font-mono-tabular mt-0.5 text-[15px] font-semibold text-[var(--text-primary)] capitalize">
+                  {printer?.state ?? "Not recorded"}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2.5">
+                <div className="text-[11px] text-[var(--text-secondary)]">Fan Speed</div>
+                <div className="font-mono-tabular mt-0.5 text-[15px] font-semibold text-[var(--text-primary)]">
+                  {fanPct !== null ? `${fanPct}%` : "Not recorded"}
+                </div>
+              </div>
+            )}
 
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-3 py-2.5">
               <div className="text-[11px] text-[var(--text-secondary)]">Z-Height</div>
@@ -387,10 +436,11 @@ function LayerReportCard({ run, layerData, index, onNavigateToLayer }) {
 export function AllLayersReportPage({
   run,
   layers,
+  accuracy = null,
+  transport = null,
   onBackToWorkstation,
   onNavigateToLayer,
 }) {
-  // Reverse order: Layer N, Layer N-1, Layer N-2, ...
   const descendingLayers = [...layers].sort((a, b) => b.layer - a.layer);
   const backHref = `/?run=${encodeURIComponent(run.run_id)}`;
 
@@ -423,6 +473,8 @@ export function AllLayersReportPage({
         </a>
       </div>
 
+      <AccuracyChart accuracy={accuracy} />
+
       <div className="space-y-4">
         {descendingLayers.map((layerData, index) => (
           <LayerReportCard
@@ -430,6 +482,7 @@ export function AllLayersReportPage({
             run={run}
             layerData={layerData}
             index={index}
+            transport={transport}
             onNavigateToLayer={onNavigateToLayer}
           />
         ))}

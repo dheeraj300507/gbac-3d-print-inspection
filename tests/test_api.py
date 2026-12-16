@@ -648,3 +648,97 @@ def test_serial_transport_runtime_provenance_and_dashboard_label(
     assert "MOONRAKER" in labels["http"] and "HttpTransport" in labels["http"]
     assert labels["unknown"] == "Not recorded"
     assert "Moonraker" not in labels["unknown"]
+
+
+def test_truncated_audit_line_does_not_break_runs_or_detail(tmp_path: Path) -> None:
+    good_id = "run_good"
+    bad_id = "run_truncated"
+    _write_audit(tmp_path / good_id, _sample_events(good_id))
+
+    bad_dir = tmp_path / bad_id
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    valid_lines = [json.dumps(e) for e in _sample_events(bad_id)[:2]]
+    (bad_dir / "audit.jsonl").write_text(
+        "\n".join(valid_lines) + '\n{"ts": "2026-12-16T00:00:00Z", "broken\n',
+        encoding="utf-8",
+    )
+
+    runs = list_runs(tmp_path)
+    assert len(runs) == 2
+    by_id = {item["run_id"]: item for item in runs}
+    assert by_id[good_id]["corrupt_lines"] == 0
+    assert by_id[bad_id]["corrupt_lines"] == 1
+    assert by_id[bad_id]["audit_truncated"] is True
+
+    detail = get_run_detail(tmp_path, bad_id)
+    assert detail["corrupt_lines"] == 1
+    assert detail["audit_truncated"] is True
+    assert len(detail["layers"]) == 1
+
+
+def test_api_readback_check_detects_verified_and_mismatch(tmp_path: Path) -> None:
+    run_id = "run_readback_check"
+    events = _sample_events(run_id)
+    # Give layer 25 a matching extrude_factor=1.05 for M221 S105 sent on layer 20.
+    events[6]["payload"]["state"] = {
+        "extrude_factor": 1.05,
+        "speed_factor": 1.0,
+        "hotend_target": 205.0,
+    }
+    _write_audit(tmp_path / run_id, events)
+    detail = get_run_detail(tmp_path, run_id)
+    layer20 = next(item for item in detail["layers"] if item["layer"] == 20)
+    assert layer20["execution"]["readback_check"]["status"] == "verified"
+    assert layer20["execution"]["readback_check"]["observed"]["flow_pct"] == 105.0
+
+    # Now verify mismatch detection when printer ignored M221 S105 (still 1.00).
+    run_bad = "run_readback_mismatch"
+    events_bad = _sample_events(run_bad)
+    events_bad[6]["payload"]["state"] = {"extrude_factor": 1.00}
+    _write_audit(tmp_path / run_bad, events_bad)
+    detail_bad = get_run_detail(tmp_path, run_bad)
+    layer20_bad = next(item for item in detail_bad["layers"] if item["layer"] == 20)
+    assert layer20_bad["execution"]["readback_check"]["status"] == "mismatch"
+
+
+def test_dashboard_format_helpers_for_executor_and_parse_failed() -> None:
+    import shutil
+    import subprocess
+
+    node_exe = shutil.which("node")
+    assert node_exe is not None
+    script = (
+        "const fs = require('fs');\n"
+        "const esbuild = require('./node_modules/esbuild');\n"
+        "const src = fs.readFileSync('src/lib/format.js', 'utf8');\n"
+        "const out = esbuild.transformSync(src, { loader: 'js', format: 'cjs' }).code;\n"
+        "const m = { exports: {} };\n"
+        "new Function('exports', 'require', 'module', out)(m.exports, require, m);\n"
+        "const { formatRecommendation, recommendationTone, classifyVisionStatus } = m.exports;\n"
+        "const res = {\n"
+        "  execRec: formatRecommendation({ next: 'executor' }, null, null),\n"
+        "  execApplied: formatRecommendation({ next: 'executor' }, null, null, { sent: ['M221 S105'] }),\n"
+        "  execTone: recommendationTone({ next: 'executor' }, null, null),\n"
+        "  humanRec: formatRecommendation({ next: 'human' }, null, null),\n"
+        "  humanTone: recommendationTone({ next: 'human' }, null, null),\n"
+        "  parseFail: classifyVisionStatus({ parse_ok: false, assessable: false, defect_class: null }, { route: 'escalate' }),\n"
+        "  cleanPass: classifyVisionStatus({ parse_ok: true, assessable: true, defect_class: 'clean' }, { route: 'resume' }),\n"
+        "};\n"
+        "console.log(JSON.stringify(res));\n"
+    )
+    proc = subprocess.run(
+        [node_exe, "-e", script],
+        cwd=ROOT / "dashboard",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["execRec"] == "APPLY BOUNDED FIX"
+    assert res["execApplied"] == "BOUNDED FIX APPLIED"
+    assert res["execTone"] == "action"
+    assert res["humanRec"] == "ESCALATE TO HUMAN"
+    assert res["humanTone"] == "escalate"
+    assert res["parseFail"]["isPass"] is False
+    assert res["parseFail"]["kind"] == "parse_failed"
+    assert res["cleanPass"]["isPass"] is True

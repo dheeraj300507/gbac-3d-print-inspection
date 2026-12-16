@@ -1,6 +1,7 @@
 import { AlertTriangle } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AllLayersReportPage } from "./components/AllLayersReportPage";
+import { AccuracyChart } from "./components/bklit/AccuracyChart";
 import { LayerDetailsPanel } from "./components/LayerDetailsPanel";
 import { LogsPanel } from "./components/LogsPanel";
 import { TelemetryPanel } from "./components/TelemetryPanel";
@@ -53,8 +54,14 @@ export default function App() {
   const [snapshot, setSnapshot] = useState(null);
   const [requestedRunId, setRequestedRunId] = useState(initialLoc.runId);
   const [selectedLayer, setSelectedLayer] = useState(initialLoc.layer);
+  const [followLatest, setFollowLatest] = useState(initialLoc.layer === null);
+  const followLatestRef = useRef(initialLoc.layer === null);
   const [loadError, setLoadError] = useState(null);
   const [autoPoll] = useState(true);
+
+  useEffect(() => {
+    followLatestRef.current = followLatest;
+  }, [followLatest]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -62,50 +69,52 @@ export default function App() {
       setIsReportRoute(next.isReport);
       setRequestedRunId(next.runId);
       setSelectedLayer(next.layer);
+      const shouldFollow = next.layer === null;
+      setFollowLatest(shouldFollow);
+      followLatestRef.current = shouldFollow;
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  const fetchSnapshot = useCallback(async (runIdToLoad) => {
-    try {
-      const next = await loadDashboardSnapshot(runIdToLoad);
-      setLoadError(null);
-      setSnapshot(next);
-      const nextLayers = next.run?.layers ?? [];
-      if (nextLayers.length > 0) {
-        setSelectedLayer((prev) => {
-          if (prev !== null && nextLayers.some((l) => l.layer === prev)) {
-            return prev;
-          }
-          return nextLayers[nextLayers.length - 1].layer;
-        });
-      } else {
-        setSelectedLayer(null);
-      }
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
+  const applySnapshot = useCallback((next) => {
+    setLoadError(null);
+    setSnapshot(next);
+    const nextLayers = next.run?.layers ?? [];
+    if (nextLayers.length === 0) {
+      setSelectedLayer(null);
+      return;
     }
+    const latestLayer = nextLayers[nextLayers.length - 1].layer;
+    setSelectedLayer((prev) => {
+      if (followLatestRef.current) {
+        return latestLayer;
+      }
+      if (prev !== null && nextLayers.some((l) => l.layer === prev)) {
+        return prev;
+      }
+      return latestLayer;
+    });
   }, []);
+
+  const fetchSnapshot = useCallback(
+    async (runIdToLoad) => {
+      try {
+        const next = await loadDashboardSnapshot(runIdToLoad, { includeAccuracy: true });
+        applySnapshot(next);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applySnapshot]
+  );
 
   useEffect(() => {
     let active = true;
-    loadDashboardSnapshot(requestedRunId)
+    loadDashboardSnapshot(requestedRunId, { includeAccuracy: true })
       .then((next) => {
         if (!active) return;
-        setLoadError(null);
-        setSnapshot(next);
-        const nextLayers = next.run?.layers ?? [];
-        if (nextLayers.length > 0) {
-          setSelectedLayer((prev) => {
-            if (prev !== null && nextLayers.some((l) => l.layer === prev)) {
-              return prev;
-            }
-            return nextLayers[nextLayers.length - 1].layer;
-          });
-        } else {
-          setSelectedLayer(null);
-        }
+        applySnapshot(next);
       })
       .catch((err) => {
         if (!active) return;
@@ -114,7 +123,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [requestedRunId]);
+  }, [requestedRunId, applySnapshot]);
 
   useEffect(() => {
     if (!autoPoll) return undefined;
@@ -141,7 +150,12 @@ export default function App() {
     if (typeof window === "undefined" || !run?.run_id) return;
     const params = new URLSearchParams(window.location.search);
     params.set("run", run.run_id);
-    if (!isReportRoute && activeLayer?.layer !== undefined && activeLayer?.layer !== null) {
+    if (
+      !isReportRoute &&
+      !followLatest &&
+      activeLayer?.layer !== undefined &&
+      activeLayer?.layer !== null
+    ) {
       params.set("layer", String(activeLayer.layer));
     } else {
       params.delete("layer");
@@ -151,12 +165,34 @@ export default function App() {
     if (window.location.pathname + window.location.search !== nextUrl) {
       window.history.replaceState(null, "", nextUrl);
     }
-  }, [isReportRoute, run?.run_id, activeLayer?.layer]);
+  }, [isReportRoute, followLatest, run?.run_id, activeLayer?.layer]);
 
   const handleSelectRun = useCallback((nextRunId) => {
+    followLatestRef.current = true;
+    setFollowLatest(true);
     setSelectedLayer(null);
     setRequestedRunId(nextRunId);
   }, []);
+
+  const handleSelectLayer = useCallback(
+    (nextLayer) => {
+      const latestLayer =
+        layers.length > 0 ? layers[layers.length - 1].layer : null;
+      const atLatest = latestLayer !== null && nextLayer === latestLayer;
+      followLatestRef.current = atLatest;
+      setFollowLatest(atLatest);
+      setSelectedLayer(nextLayer);
+    },
+    [layers]
+  );
+
+  const handleFollowLatest = useCallback(() => {
+    followLatestRef.current = true;
+    setFollowLatest(true);
+    if (layers.length > 0) {
+      setSelectedLayer(layers[layers.length - 1].layer);
+    }
+  }, [layers]);
 
   const reportHref = run?.run_id
     ? `/report/?run=${encodeURIComponent(run.run_id)}`
@@ -173,7 +209,15 @@ export default function App() {
   const handleBackToWorkstation = useCallback(
     (layerOverride = null) => {
       if (layerOverride !== null) {
+        const latestLayer =
+          layers.length > 0 ? layers[layers.length - 1].layer : null;
+        const atLatest = latestLayer !== null && layerOverride === latestLayer;
+        followLatestRef.current = atLatest;
+        setFollowLatest(atLatest);
         setSelectedLayer(layerOverride);
+      } else {
+        followLatestRef.current = true;
+        setFollowLatest(true);
       }
       if (typeof window !== "undefined" && run?.run_id) {
         const params = new URLSearchParams();
@@ -187,7 +231,7 @@ export default function App() {
       }
       setIsReportRoute(false);
     },
-    [run?.run_id, activeLayer?.layer]
+    [run?.run_id, activeLayer?.layer, layers]
   );
 
   const activeMode = run?.mode ?? runtime?.mode ?? null;
@@ -203,6 +247,9 @@ export default function App() {
     run?.final_outcome === "human_flagged" ||
     safetyFlags.length > 0 ||
     Boolean(activeLayer?.human_flag);
+
+  const isHttpError =
+    typeof loadError === "string" && /returned HTTP \d+/.test(loadError);
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -220,7 +267,9 @@ export default function App() {
         activeLayer={activeLayer}
         layers={layers}
         onSelectRun={handleSelectRun}
-        onSelectLayer={setSelectedLayer}
+        onSelectLayer={handleSelectLayer}
+        followLatest={followLatest}
+        onFollowLatest={handleFollowLatest}
         showLayerProgress={!isReportRoute}
       />
 
@@ -239,11 +288,43 @@ export default function App() {
               className="h-4 w-4 shrink-0 text-rose-400"
             />
             <span>
-              Unable to reach local GBAC API (<span translate="no">{loadError}</span>). Verify{" "}
+              {isHttpError ? (
+                <>
+                  GBAC API returned an error (<span translate="no">{loadError}</span>). Check{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    runs/
+                  </code>{" "}
+                  audit logs or API output.
+                </>
+              ) : (
+                <>
+                  Unable to reach local GBAC API (<span translate="no">{loadError}</span>). Verify{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    python -m gbac.api
+                  </code>{" "}
+                  is running on port 8765.
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
+        {run?.audit_truncated && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-4 py-2 text-[12.5px] text-amber-200"
+          >
+            <AlertTriangle
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0 text-amber-400"
+            />
+            <span>
+              Skipped {run.corrupt_lines} truncated/corrupt line(s) in{" "}
               <code translate="no" className="font-mono-tabular">
-                python -m gbac.api
+                audit.jsonl
               </code>{" "}
-              is running on port 8765.
+              while loading this run.
             </span>
           </div>
         )}
@@ -283,43 +364,61 @@ export default function App() {
         ) : !run || !activeLayer ? (
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-6 py-20 text-center">
             <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              No recorded runs with inspected layers found
+              {run
+                ? `Run ${run.run_id} has no inspected layers yet`
+                : "No recorded runs with inspected layers found"}
             </h2>
             <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-              Start a GBAC inspection run under{" "}
-              <code translate="no" className="font-mono-tabular">
-                runs/
-              </code>{" "}
-              to inspect layer telemetry and model verdicts.
+              {run ? (
+                "Waiting for the first layer inspection checkpoint to be written."
+              ) : (
+                <>
+                  Start a GBAC inspection run under{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    runs/
+                  </code>{" "}
+                  to inspect layer telemetry and model verdicts.
+                </>
+              )}
             </p>
           </div>
         ) : isReportRoute ? (
           <AllLayersReportPage
             run={run}
             layers={layers}
+            accuracy={snapshot?.accuracy ?? null}
+            transport={effectiveTransport}
             onBackToWorkstation={() => handleBackToWorkstation(null)}
             onNavigateToLayer={(layerNum) => handleBackToWorkstation(layerNum)}
           />
         ) : (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 xl:gap-5">
-            <div className="min-w-0 lg:col-span-7">
-              <LayerDetailsPanel
-                run={run}
-                layers={layers}
-                activeLayer={activeLayer}
-                onSelectLayer={setSelectedLayer}
-                reportHref={reportHref}
-                onOpenReportPage={handleOpenReportPage}
-              />
+          <div className="space-y-4 xl:space-y-5">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 xl:gap-5">
+              <div className="min-w-0 lg:col-span-7">
+                <LayerDetailsPanel
+                  run={run}
+                  layers={layers}
+                  activeLayer={activeLayer}
+                  onSelectLayer={handleSelectLayer}
+                  reportHref={reportHref}
+                  onOpenReportPage={handleOpenReportPage}
+                />
+              </div>
+
+              <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 xl:gap-5">
+                <TelemetryPanel
+                  activeLayer={activeLayer}
+                  transport={effectiveTransport}
+                />
+                <LogsPanel
+                  logs={run.logs}
+                  activeLayerNum={activeLayer.layer}
+                  followLatest={followLatest}
+                />
+              </div>
             </div>
 
-            <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 xl:gap-5">
-              <TelemetryPanel activeLayer={activeLayer} />
-              <LogsPanel
-                logs={run.logs}
-                activeLayerNum={activeLayer.layer}
-              />
-            </div>
+            <AccuracyChart accuracy={snapshot?.accuracy ?? null} />
           </div>
         )}
       </main>

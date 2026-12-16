@@ -48,14 +48,128 @@ def _validate_run_dir(runs_dir: Path, run_id: str) -> Path:
     return candidate
 
 
-def _read_audit(audit_path: Path) -> list[dict[str, Any]]:
+_M221_CMD_RE = re.compile(r"^M221\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_M220_CMD_RE = re.compile(r"^M220\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_M104_CMD_RE = re.compile(r"^M104\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _read_audit_safe(audit_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Read audit.jsonl line-by-line, skipping truncated/corrupt JSON lines."""
     records: list[dict[str, Any]] = []
+    corrupt_lines = 0
     with open(audit_path, "r", encoding="utf-8") as handle:
         for line in handle:
             text = line.strip()
-            if text:
-                records.append(json.loads(text))
+            if not text:
+                continue
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                corrupt_lines += 1
+                continue
+            if isinstance(parsed, dict):
+                records.append(parsed)
+            else:
+                corrupt_lines += 1
+    return records, corrupt_lines
+
+
+def _read_audit(audit_path: Path) -> list[dict[str, Any]]:
+    records, _ = _read_audit_safe(audit_path)
     return records
+
+
+def _parse_commanded_targets(commands: list[str]) -> dict[str, float]:
+    """Extract commanded parameter targets (flow_pct, speed_pct, hotend_target_c)."""
+    targets: dict[str, float] = {}
+    for raw in commands:
+        cmd = str(raw).split(";", 1)[0].strip()
+        if m := _M221_CMD_RE.match(cmd):
+            targets["flow_pct"] = float(m.group(1))
+        elif m := _M220_CMD_RE.match(cmd):
+            targets["speed_pct"] = float(m.group(1))
+        elif m := _M104_CMD_RE.match(cmd):
+            targets["hotend_target_c"] = float(m.group(1))
+    return targets
+
+
+def _evaluate_readback(
+    commands: list[str],
+    state: dict[str, Any] | None,
+    *,
+    source: str,
+    observed_layer: int | None,
+) -> dict[str, Any]:
+    commanded = _parse_commanded_targets(commands)
+    if not commanded:
+        return {
+            "commanded": {},
+            "source": "not_recorded",
+            "layer": observed_layer,
+            "observed": {},
+            "status": "no_targets",
+        }
+    if not isinstance(state, dict):
+        return {
+            "commanded": commanded,
+            "source": "not_recorded",
+            "layer": observed_layer,
+            "observed": {},
+            "status": "not_recorded",
+        }
+
+    observed: dict[str, float] = {}
+    mismatches: list[str] = []
+    checked = 0
+
+    if "flow_pct" in commanded:
+        ext = state.get("extrude_factor")
+        if isinstance(ext, (int, float)):
+            obs_flow = round(float(ext) * 100.0, 2)
+            observed["flow_pct"] = obs_flow
+            checked += 1
+            if abs(obs_flow - commanded["flow_pct"]) > 0.5:
+                mismatches.append(
+                    f"flow commanded {commanded['flow_pct']:g}%, observed {obs_flow:g}%"
+                )
+
+    if "speed_pct" in commanded:
+        spd = state.get("speed_factor")
+        if isinstance(spd, (int, float)):
+            obs_speed = round(float(spd) * 100.0, 2)
+            observed["speed_pct"] = obs_speed
+            checked += 1
+            if abs(obs_speed - commanded["speed_pct"]) > 0.5:
+                mismatches.append(
+                    f"speed commanded {commanded['speed_pct']:g}%, observed {obs_speed:g}%"
+                )
+
+    if "hotend_target_c" in commanded:
+        ht = state.get("hotend_target")
+        if isinstance(ht, (int, float)):
+            obs_ht = round(float(ht), 2)
+            observed["hotend_target_c"] = obs_ht
+            checked += 1
+            if abs(obs_ht - commanded["hotend_target_c"]) > 0.5:
+                mismatches.append(
+                    f"hotend target commanded {commanded['hotend_target_c']:g}°C, observed {obs_ht:g}°C"
+                )
+
+    if checked == 0:
+        status = "not_recorded"
+    elif mismatches:
+        status = "mismatch"
+    else:
+        status = "verified"
+
+    return {
+        "commanded": commanded,
+        "source": source,
+        "layer": observed_layer,
+        "observed": observed,
+        "mismatches": mismatches,
+        "status": status,
+    }
 
 
 def _infer_job_context(payload: dict[str, Any]) -> bool | None:
@@ -222,7 +336,7 @@ def _runtime_provenance() -> dict[str, Any]:
 
 
 def _summarize_run(run_dir: Path) -> dict[str, Any]:
-    records = _read_audit(run_dir / "audit.jsonl")
+    records, corrupt_lines = _read_audit_safe(run_dir / "audit.jsonl")
     run_id = run_dir.name
     started_at = records[0].get("ts") if records else None
     mode = records[0].get("mode") if records else None
@@ -337,6 +451,8 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
         "final_outcome": _extract_outcome(records, summary_payload),
         "frames_recorded": _run_has_recorded_frames(run_dir, summary_payload),
         "has_ground_truth": (run_dir / "ground_truth.json").is_file(),
+        "corrupt_lines": corrupt_lines,
+        "audit_truncated": corrupt_lines > 0,
     }
 
 
@@ -347,7 +463,35 @@ def list_runs(runs_dir: Path) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for entry in runs_dir.iterdir():
         if entry.is_dir() and (entry / "audit.jsonl").is_file():
-            summaries.append(_summarize_run(entry))
+            try:
+                summaries.append(_summarize_run(entry))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                summaries.append(
+                    {
+                        "run_id": entry.name,
+                        "started_at": None,
+                        "mode": None,
+                        "run_source": None,
+                        "transport": None,
+                        "software_loop": False,
+                        "no_printer": False,
+                        "vision_source": None,
+                        "vision_model": None,
+                        "planner_source": None,
+                        "planner_model": None,
+                        "planner_url_configured": False,
+                        "guard_threshold": None,
+                        "guard_source": None,
+                        "layer_count": 0,
+                        "defect_classes": [],
+                        "final_outcome": "corrupt",
+                        "frames_recorded": False,
+                        "has_ground_truth": False,
+                        "corrupt_lines": 1,
+                        "audit_truncated": True,
+                        "error": str(exc),
+                    }
+                )
     summaries.sort(
         key=lambda item: (item.get("started_at") or "", item["run_id"]),
         reverse=True,
@@ -624,10 +768,14 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
                 "withheld": False,
                 "sent": [],
                 "withheld_commands": [],
+                "readback": None,
+                "readback_check": None,
             }
             cmd = payload.get("command")
             if cmd is not None:
                 exe["sent"].append(cmd)
+            if isinstance(payload.get("readback"), dict):
+                exe["readback"] = payload.get("readback")
             slot["execution"] = exe
             slot["command_sent"] = list(exe["sent"])
         elif ev == "command_withheld":
@@ -659,6 +807,33 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             slot["human_flag"] = payload
 
     ordered_layers = [layers_map[k] for k in sorted(layers_map)]
+    for idx, layer_obj in enumerate(ordered_layers):
+        exe = layer_obj.get("execution")
+        if exe and not exe.get("withheld") and exe.get("sent"):
+            immediate_rb = exe.get("readback")
+            if isinstance(immediate_rb, dict) and immediate_rb:
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    immediate_rb,
+                    source="command_readback",
+                    observed_layer=layer_obj["layer"],
+                )
+            elif idx + 1 < len(ordered_layers):
+                next_layer = ordered_layers[idx + 1]
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    next_layer.get("printer_state"),
+                    source="next_layer_checkpoint",
+                    observed_layer=next_layer["layer"],
+                )
+            else:
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    None,
+                    source="not_recorded",
+                    observed_layer=None,
+                )
+
     return {
         **summary_info,
         "runtime": _runtime_provenance(),
@@ -706,11 +881,14 @@ def compute_accuracy(runs_dir: Path) -> dict[str, Any]:
     per_class: dict[str, dict[str, Any]] = {}
 
     for run_dir in run_dirs:
-        gt = _load_ground_truth(run_dir)
-        if not gt:
+        try:
+            gt = _load_ground_truth(run_dir)
+            if not gt:
+                continue
+            records, _ = _read_audit_safe(run_dir / "audit.jsonl")
+        except (OSError, ValueError):
             continue
         runs_with_gt += 1
-        records = _read_audit(run_dir / "audit.jsonl")
         vision_by_layer: dict[int, dict[str, Any]] = {}
         for rec in records:
             if rec.get("event") == "vision_result" and rec.get("layer") is not None:

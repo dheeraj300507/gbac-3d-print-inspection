@@ -6,20 +6,43 @@ import {
   Sparkles,
   Eye,
 } from "lucide-react";
+import {
+  classifyVisionStatus,
+  formatRecommendation,
+  recommendationTone,
+} from "../lib/format";
 import { cn } from "../lib/utils";
 
-function formatRecommendation(decision, plan, verifier) {
-  if (verifier?.verdict && verifier.verdict !== "better") {
-    return `ROLLBACK & HUMAN REVIEW (${verifier.verdict})`;
+function readbackSummary(readbackCheck) {
+  if (!readbackCheck) return null;
+  if (readbackCheck.status === "verified") {
+    const obs = readbackCheck.observed ?? {};
+    const parts = [];
+    if (obs.flow_pct !== undefined) parts.push(`flow ${obs.flow_pct}%`);
+    if (obs.speed_pct !== undefined) parts.push(`speed ${obs.speed_pct}%`);
+    if (obs.hotend_target_c !== undefined) parts.push(`hotend ${obs.hotend_target_c}°C`);
+    const where =
+      readbackCheck.source === "next_layer_checkpoint" && readbackCheck.layer
+        ? `at L${readbackCheck.layer}`
+        : "post-send";
+    return {
+      tone: "text-emerald-300",
+      text: `Verified ${where}${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`,
+    };
   }
-  const next = decision?.next ?? plan?.decision ?? null;
-  if (next === "resume") return "CONTINUE PRINT";
-  if (next === "plan") return "APPLY BOUNDED FIX";
-  if (next === "wait") return "OBSERVE NEXT CHECKPOINT";
-  if (next === "escalate_human" || next === "human_flag") return "ESCALATE TO HUMAN";
-  if (next === "cancel" || next === "stop") return "HALT & CANCEL PRINT";
-  if (next) return String(next).replace(/_/g, " ").toUpperCase();
-  return "NOT RECORDED";
+  if (readbackCheck.status === "mismatch") {
+    return {
+      tone: "text-rose-300",
+      text: `Mismatch: ${(readbackCheck.mismatches ?? []).join("; ")}`,
+    };
+  }
+  if (readbackCheck.status === "not_recorded") {
+    return {
+      tone: "text-amber-300",
+      text: "Post-send readback not recorded in audit",
+    };
+  }
+  return null;
 }
 
 export function LayerDetailsPanel({
@@ -43,7 +66,10 @@ export function LayerDetailsPanel({
   const canPrev = activeIdx > 0;
   const canNext = activeIdx >= 0 && activeIdx < layers.length - 1;
 
-  const hasDefect = vision?.defect_class && vision.defect_class !== "clean";
+  const visionStatus = classifyVisionStatus(vision, gate);
+  const recLabel = formatRecommendation(decision, plan, verifier, execution);
+  const recTone = recommendationTone(decision, plan, verifier);
+  const rb = readbackSummary(execution?.readback_check);
 
   const sentCommands =
     execution?.sent?.length > 0
@@ -54,8 +80,10 @@ export function LayerDetailsPanel({
   const withheldCommands = execution?.withheld_commands ?? [];
 
   const totalLayers =
-    activeLayer?.printer_state?.total_layer ??
-    (layers.length > 0 ? layers[layers.length - 1].layer : null);
+    typeof activeLayer?.printer_state?.total_layer === "number" &&
+    activeLayer.printer_state.total_layer > 0
+      ? activeLayer.printer_state.total_layer
+      : null;
 
   return (
     <section
@@ -132,9 +160,7 @@ export function LayerDetailsPanel({
               <dt className="text-[var(--text-secondary)]">Layer No:</dt>
               <dd className="font-mono-tabular font-semibold text-[var(--text-primary)]">
                 {activeLayer.layer}
-                {totalLayers && totalLayers !== activeLayer.layer
-                  ? ` / ${totalLayers}`
-                  : ""}{" "}
+                {totalLayers !== null ? ` / ${totalLayers}` : ""}{" "}
                 <span className="font-normal text-[var(--text-muted)]">
                   ({activeIdx + 1} of {layers.length} inspected)
                 </span>
@@ -159,21 +185,27 @@ export function LayerDetailsPanel({
               <dd
                 className={cn(
                   "font-mono-tabular text-right font-medium",
-                  hasDefect ? "text-rose-300" : "text-emerald-300"
+                  visionStatus.isPass
+                    ? "text-emerald-300"
+                    : visionStatus.kind === "parse_failed" ||
+                        visionStatus.kind === "unassessable"
+                      ? "text-amber-300"
+                      : visionStatus.isFail
+                        ? "text-rose-300"
+                        : "text-[var(--text-muted)]"
                 )}
               >
-                {vision
-                  ? hasDefect
-                    ? `${vision.defect_class} (${vision.severity ?? "unknown"})`
-                    : "0 detected (PASS)"
-                  : "Not recorded"}
+                {visionStatus.label}
               </dd>
             </div>
 
             <div className="pt-1">
               <dt className="mb-1 text-[var(--text-secondary)]">Summary:</dt>
               <dd className="text-[12.5px] leading-relaxed text-[var(--text-primary)] [overflow-wrap:anywhere]">
-                {vision?.summary ?? "No vision summary recorded for this layer."}
+                {vision?.summary ??
+                  (vision?.parse_ok === false
+                    ? vision.error ?? "Vision output failed schema/JSON parse."
+                    : "No vision summary recorded for this layer.")}
               </dd>
             </div>
           </dl>
@@ -187,11 +219,18 @@ export function LayerDetailsPanel({
               className="font-mono-tabular rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-terminal)] px-3 py-2.5 text-[12px] leading-relaxed text-slate-300"
             >
               {sentCommands.length > 0 ? (
-                sentCommands.map((cmd, idx) => (
-                  <div key={`${cmd}-${idx}`} className="text-amber-300">
-                    {cmd};
-                  </div>
-                ))
+                <>
+                  {sentCommands.map((cmd, idx) => (
+                    <div key={`${cmd}-${idx}`} className="text-amber-300">
+                      {cmd};
+                    </div>
+                  ))}
+                  {rb && (
+                    <div className={cn("mt-1.5 text-[11px]", rb.tone)}>
+                      Readback: {rb.text}
+                    </div>
+                  )}
+                </>
               ) : withheldCommands.length > 0 ? (
                 withheldCommands.map((cmd, idx) => (
                   <div key={`${cmd}-${idx}`} className="text-sky-300">
@@ -243,11 +282,13 @@ export function LayerDetailsPanel({
                   <span className="font-medium text-[var(--text-primary)]">
                     • Surface Assessable:
                   </span>{" "}
-                  {vision.assessable === true
-                    ? "Yes — top surface clearly visible"
-                    : vision.assessable === false
-                      ? "No — blocked, blurred, or unassessable"
-                      : "Not recorded"}
+                  {vision.parse_ok === false
+                    ? "No — vision output failed to parse"
+                    : vision.assessable === true
+                      ? "Yes — top surface clearly visible"
+                      : vision.assessable === false
+                        ? "No — blocked, blurred, or unassessable"
+                        : "Not recorded"}
                 </li>
                 <li>
                   <span className="font-medium text-[var(--text-primary)]">
@@ -274,18 +315,15 @@ export function LayerDetailsPanel({
                     translate="no"
                     className={cn(
                       "font-mono-tabular inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-semibold",
-                      vision.defect_class === "clean"
+                      visionStatus.isPass
                         ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                        : vision.parse_ok
-                          ? "border-rose-500/35 bg-rose-500/15 text-rose-300"
-                          : "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                        : visionStatus.kind === "parse_failed" ||
+                            visionStatus.kind === "unassessable"
+                          ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
+                          : "border-rose-500/35 bg-rose-500/15 text-rose-300"
                     )}
                   >
-                    {vision.defect_class === "clean"
-                      ? "PASSED"
-                      : gate?.route
-                        ? String(gate.route).toUpperCase()
-                        : "FLAGGED"}
+                    {visionStatus.verdictTag}
                   </span>
                 </li>
               </ul>
@@ -349,6 +387,13 @@ export function LayerDetailsPanel({
                 </p>
               )}
 
+              {rb && (
+                <p className={cn("font-mono-tabular text-[12px]", rb.tone)}>
+                  <span className="text-[var(--text-muted)]">Readback:</span>{" "}
+                  {rb.text}
+                </p>
+              )}
+
               {verifier && (
                 <p className="font-mono-tabular text-[12px] text-slate-300">
                   <span className="text-[var(--text-muted)]">Verifier:</span>{" "}
@@ -368,12 +413,16 @@ export function LayerDetailsPanel({
                   translate="no"
                   className={cn(
                     "font-mono-tabular",
-                    verifier?.verdict && verifier.verdict !== "better"
+                    recTone === "escalate"
                       ? "text-rose-300"
-                      : "text-emerald-300"
+                      : recTone === "action"
+                        ? "text-amber-300"
+                        : recTone === "ok"
+                          ? "text-emerald-300"
+                          : "text-[var(--text-secondary)]"
                   )}
                 >
-                  {formatRecommendation(decision, plan, verifier)}
+                  {recLabel}
                 </span>
               </div>
             </div>

@@ -5,7 +5,7 @@ function statusPillClasses(outcome) {
   if (outcome === "completed") {
     return "border-emerald-500/35 bg-emerald-500/12 text-emerald-300";
   }
-  if (outcome === "safety_flag" || outcome === "human_flagged") {
+  if (outcome === "safety_flag" || outcome === "human_flagged" || outcome === "corrupt") {
     return "border-rose-500/40 bg-rose-500/15 text-rose-300";
   }
   return "border-amber-500/35 bg-amber-500/12 text-amber-300";
@@ -19,6 +19,8 @@ export function WorkstationHeader({
   layers,
   onSelectRun,
   onSelectLayer,
+  followLatest = true,
+  onFollowLatest,
   showLayerProgress = true,
 }) {
   const activeMode = run?.mode ?? runtime?.mode ?? null;
@@ -27,31 +29,36 @@ export function WorkstationHeader({
 
   const activeIdx = layers.findIndex((l) => l.layer === activeLayer?.layer);
   const inspectedCount = layers.length;
-  const totalLayers = printer?.total_layer ?? null;
+  const totalLayers =
+    typeof printer?.total_layer === "number" && printer.total_layer > 0
+      ? printer.total_layer
+      : null;
 
-  let progressPct = 0;
+  let scrubPct = 0;
   if (activeLayer) {
-    if (typeof totalLayers === "number" && totalLayers > 0) {
-      progressPct = Math.max(
+    if (totalLayers !== null) {
+      scrubPct = Math.max(
         0,
         Math.min(100, Math.round((activeLayer.layer / totalLayers) * 100))
       );
     } else if (inspectedCount > 0 && activeIdx >= 0) {
-      progressPct = Math.round(((activeIdx + 1) / inspectedCount) * 100);
+      scrubPct = Math.round(((activeIdx + 1) / inspectedCount) * 100);
     }
   }
 
   const layerLabel = activeLayer
-    ? totalLayers
-      ? `Layer ${activeLayer.layer}/${totalLayers} (${progressPct}%)`
-      : `Layer ${activeLayer.layer} · ${activeIdx + 1}/${inspectedCount} (${progressPct}%)`
+    ? totalLayers !== null
+      ? `Layer ${activeLayer.layer}/${totalLayers} (${scrubPct}%)`
+      : `Layer ${activeLayer.layer} · ${activeIdx + 1}/${inspectedCount} inspected`
     : "No layer selected";
 
-  const plannerTag = run?.planner_source
-    ? `planner: ${run.planner_source}`
-    : runtime?.planner_url_configured
-      ? "planner: remote"
-      : "planner: canned";
+  const plannerTag = run
+    ? `planner: ${run.planner_source ?? "not recorded"}`
+    : runtime
+      ? runtime.planner_url_configured
+        ? "planner: remote"
+        : "planner: canned"
+      : "planner: not recorded";
 
   return (
     <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-panel)]">
@@ -113,7 +120,7 @@ export function WorkstationHeader({
           )}
 
           {showLayerProgress && activeLayer && (
-            <div className="flex min-w-[168px] flex-col gap-1.5">
+            <div className="flex min-w-[180px] flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="gbac-layer-progress-range"
@@ -121,7 +128,16 @@ export function WorkstationHeader({
                 >
                   {layerLabel}
                 </label>
-                {typeof printer?.sd_progress === "number" && (
+                {!followLatest && onFollowLatest && (
+                  <button
+                    type="button"
+                    onClick={onFollowLatest}
+                    className="font-mono-tabular cursor-pointer rounded border border-sky-400/45 bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-300 transition-colors hover:bg-sky-500/20"
+                  >
+                    Follow latest
+                  </button>
+                )}
+                {followLatest && typeof printer?.sd_progress === "number" && (
                   <span className="font-mono-tabular text-[10.5px] text-[var(--text-muted)]">
                     SD {formatFixed1(printer.sd_progress * 100)}%
                   </span>
@@ -135,7 +151,7 @@ export function WorkstationHeader({
                 >
                   <div
                     className="h-full rounded-full bg-sky-400 transition-[width] duration-200"
-                    style={{ width: `${progressPct}%` }}
+                    style={{ width: `${scrubPct}%` }}
                   />
                 </div>
                 {inspectedCount > 1 && (
@@ -143,7 +159,7 @@ export function WorkstationHeader({
                     <span
                       aria-hidden="true"
                       className="pointer-events-none absolute h-3 w-3 -translate-x-1/2 rounded-full border border-slate-950 bg-sky-300"
-                      style={{ left: `${progressPct}%` }}
+                      style={{ left: `${scrubPct}%` }}
                     />
                     <input
                       id="gbac-layer-progress-range"
