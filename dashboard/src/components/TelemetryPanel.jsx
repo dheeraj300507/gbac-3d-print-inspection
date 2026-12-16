@@ -1,7 +1,7 @@
 import { Activity } from "lucide-react";
 import { formatFixed1, formatFixed3 } from "../lib/format";
 
-export function TelemetryPanel({ activeLayer, autoPoll }) {
+export function TelemetryPanel({ activeLayer }) {
   const printer = activeLayer?.printer_state ?? null;
 
   const nozzleVal = formatFixed1(printer?.hotend_temperature);
@@ -29,23 +29,14 @@ export function TelemetryPanel({ activeLayer, autoPoll }) {
       aria-labelledby="live-telemetry-heading"
       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-5"
     >
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Activity aria-hidden="true" className="h-5 w-5 text-sky-400" />
-          <h2
-            id="live-telemetry-heading"
-            className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)] [text-wrap:balance]"
-          >
-            Live Telemetry
-          </h2>
-        </div>
-
-        <span
-          translate="no"
-          className="font-mono-tabular rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-0.5 text-[10.5px] font-medium tracking-wider text-sky-300"
+      <div className="mb-4 flex items-center gap-2">
+        <Activity aria-hidden="true" className="h-5 w-5 text-sky-400" />
+        <h2
+          id="live-telemetry-heading"
+          className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)] [text-wrap:balance]"
         >
-          {autoPoll ? "POLLING · 3S" : "CHECKPOINT SNAPSHOT"}
-        </span>
+          Telemetry
+        </h2>
       </div>
 
       {/* 3x2 Live Printer Telemetry Grid */}

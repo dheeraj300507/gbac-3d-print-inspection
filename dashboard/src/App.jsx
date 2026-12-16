@@ -314,14 +314,10 @@ export default function App() {
             </div>
 
             <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 xl:gap-5">
-              <TelemetryPanel
-                activeLayer={activeLayer}
-                autoPoll={autoPoll}
-              />
+              <TelemetryPanel activeLayer={activeLayer} />
               <LogsPanel
                 logs={run.logs}
                 activeLayerNum={activeLayer.layer}
-                autoPoll={autoPoll}
               />
             </div>
           </div>

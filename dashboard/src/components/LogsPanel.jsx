@@ -16,7 +16,7 @@ const TAG_COLORS = {
   WARN: "text-rose-400",
 };
 
-export function LogsPanel({ logs, activeLayerNum, autoPoll }) {
+export function LogsPanel({ logs, activeLayerNum }) {
   const entries = Array.isArray(logs) ? logs : [];
 
   return (
@@ -24,23 +24,14 @@ export function LogsPanel({ logs, activeLayerNum, autoPoll }) {
       aria-labelledby="simplified-logs-heading"
       className="flex flex-1 flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] p-4 sm:p-5"
     >
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Terminal aria-hidden="true" className="h-4 w-4 text-sky-400" />
-          <h2
-            id="simplified-logs-heading"
-            className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)] [text-wrap:balance]"
-          >
-            Simplified Logs
-          </h2>
-        </div>
-
-        <span
-          translate="no"
-          className="font-mono-tabular rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-0.5 text-[10.5px] font-medium tracking-wider text-emerald-300"
+      <div className="mb-3 flex items-center gap-2">
+        <Terminal aria-hidden="true" className="h-4 w-4 text-sky-400" />
+        <h2
+          id="simplified-logs-heading"
+          className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)] [text-wrap:balance]"
         >
-          {autoPoll ? "LIVE AUDIT STREAM" : `${entries.length} AUDIT EVENTS`}
-        </span>
+          Simplified Logs
+        </h2>
       </div>
 
       <div

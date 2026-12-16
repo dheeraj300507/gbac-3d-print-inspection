@@ -58,7 +58,7 @@ export function WorkstationHeader({
       <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3 xl:px-6">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           <h1 className="text-[17px] font-semibold tracking-tight text-[var(--text-primary)] [text-wrap:balance] sm:text-[18px]">
-            <span translate="no">GBAC</span> Closed-Loop Workstation
+            <span translate="no">GBAC</span> Workstation
           </h1>
 
           <span
