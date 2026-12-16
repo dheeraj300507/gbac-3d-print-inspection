@@ -355,6 +355,122 @@ def list_runs(runs_dir: Path) -> list[dict[str, Any]]:
     return summaries
 
 
+def _format_audit_log_entry(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """Format a single audit.jsonl record into a concise, read-only log line."""
+    ev = rec.get("event")
+    if ev == "llm_exchange":
+        return None
+    payload = rec.get("payload") or {}
+    layer = rec.get("layer")
+    ts = rec.get("ts")
+    stage = rec.get("stage")
+    tag = "SYS"
+    message = str(ev or "event")
+
+    if ev == "layer_captured":
+        tag = "CAM"
+        top = (payload.get("images") or {}).get("top") or {}
+        src = top.get("source") or "none"
+        state = payload.get("state") or {}
+        parts = [f"Layer {layer} captured (source={src})"]
+        if state.get("hotend_temperature") is not None:
+            parts.append(f"nozzle {state['hotend_temperature']}°C")
+        if state.get("bed_temperature") is not None:
+            parts.append(f"bed {state['bed_temperature']}°C")
+        message = " · ".join(parts)
+    elif ev == "vision_result":
+        tag = "VLM"
+        model = payload.get("model") or rec.get("model") or "vision"
+        if payload.get("parse_ok"):
+            rep = payload.get("report") or {}
+            cls = rep.get("primary_class") or "unknown"
+            sev = rep.get("severity") or "unknown"
+            conf = rep.get("confidence") or "unknown"
+            lat = payload.get("latency_ms")
+            lat_str = f", {lat} ms" if lat is not None else ""
+            message = f"Vision ({model}): {cls} · severity={sev}, confidence={conf}{lat_str}"
+        else:
+            err = payload.get("failure_reason") or payload.get("parse_error") or payload.get("error") or "unparseable"
+            message = f"Vision ({model}) failed: {err}"
+    elif ev == "gate_verdict":
+        tag = "GATE"
+        route = payload.get("route") or "unknown"
+        reason = payload.get("reason") or ""
+        message = f"Gate route={route}" + (f" ({reason})" if reason else "")
+    elif ev in ("guard_passed", "guard_blocked"):
+        tag = "GUARD"
+        verb = "passed" if ev == "guard_passed" else "blocked"
+        reason = payload.get("reason") or ""
+        thresh = payload.get("threshold_used")
+        extra = f", threshold={thresh}" if thresh is not None else ""
+        message = f"Guard {verb}: {reason}{extra}"
+    elif ev == "plan_proposed":
+        tag = "LLM"
+        model = payload.get("model") or rec.get("model") or "planner"
+        decision = payload.get("decision") or "unknown"
+        cmds = payload.get("commands") or []
+        cmd_str = f" [{', '.join(cmds)}]" if cmds else ""
+        message = f"Planner ({model}) decision={decision}{cmd_str}"
+    elif ev in ("command_validated", "command_rejected"):
+        tag = "VAL"
+        if payload.get("allowed"):
+            message = "Validator allowed proposed commands"
+        else:
+            rule = payload.get("failed_rule") or "rule"
+            reason = payload.get("failed_reason") or "rejected"
+            message = f"Validator rejected ({rule}): {reason}"
+    elif ev == "command_sent":
+        tag = "CMD"
+        cmd = payload.get("command") or ""
+        ok = payload.get("ok")
+        message = f"Executed {cmd}" + (f" (ok={ok})" if ok is not None else "")
+    elif ev == "command_withheld":
+        tag = "CMD"
+        cmds = payload.get("commands") or []
+        message = f"Withheld in dryrun: {', '.join(cmds) if cmds else 'none'}"
+    elif ev == "fix_verified":
+        tag = "VER"
+        verdict = payload.get("verdict") or "unknown"
+        before_l = payload.get("before_layer")
+        after_l = payload.get("after_layer")
+        score = payload.get("score")
+        score_str = f", score={score}" if score is not None else ""
+        message = f"Verifier {verdict} (L{before_l}→L{after_l}{score_str})"
+    elif ev == "fix_rolled_back":
+        tag = "WARN"
+        reason = payload.get("reason") or "non-better verification"
+        message = f"Rolled back fix: {reason}"
+    elif ev == "human_flagged":
+        tag = "WARN"
+        reason = payload.get("reason") or payload.get("code") or "flagged"
+        message = f"Human flag raised: {reason}"
+    elif ev in ("print_paused", "print_resumed", "print_stopped"):
+        tag = "SYS"
+        action = ev.replace("print_", "")
+        reason = payload.get("reason") or ""
+        message = f"Print {action}" + (f": {reason}" if reason else "")
+    elif ev == "supervisor_decision":
+        tag = "SYS"
+        nxt = payload.get("next") or "unknown"
+        code = payload.get("reason_code") or payload.get("reason") or ""
+        message = f"Supervisor -> {nxt}" + (f" ({code})" if code else "")
+    elif ev == "run_finished":
+        tag = "INFO"
+        inspected = len(payload.get("layers_inspected") or [])
+        sent = payload.get("commands_sent", 0)
+        flags = payload.get("human_flags", 0)
+        message = f"Run finished · {inspected} layers inspected, {sent} commands sent, {flags} human flags"
+
+    return {
+        "ts": ts,
+        "layer": layer,
+        "stage": stage,
+        "event": ev,
+        "tag": tag,
+        "message": message,
+    }
+
+
 def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
     """Assemble full per-layer state for one recorded run."""
     run_dir = _validate_run_dir(runs_dir, run_id)
@@ -364,6 +480,7 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
 
     summary_payload: dict[str, Any] | None = None
     layers_map: dict[int, dict[str, Any]] = {}
+    logs: list[dict[str, Any]] = []
 
     def ensure_layer(layer_num: int) -> dict[str, Any]:
         if layer_num not in layers_map:
@@ -388,6 +505,9 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
     for rec in records:
         ev = rec.get("event")
         payload = rec.get("payload") or {}
+        formatted_log = _format_audit_log_entry(rec)
+        if formatted_log is not None:
+            logs.append(formatted_log)
         if ev == "run_finished":
             summary_payload = payload
             continue
@@ -549,6 +669,7 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
         ),
         "summary": summary_payload,
         "layers": ordered_layers,
+        "logs": logs,
     }
 
 
