@@ -143,10 +143,11 @@ def test_park_and_settle_configured_vs_unconfigured(
     assert len(res_parked.captures) == 1
     assert res_parked.captures[0].park_configured is True
     assert res_parked.captures[0].park_position == (0.0, 0.0, 50.0)
-    # Exact sequence: G90 -> G1 X0 Y0 Z50 F3000 -> M400 -> G4 P500 -> M114
+    # Exact sequence: G90 -> M83 (restored) -> G1 X0 Y0 Z50 F3000 -> M400 -> G4 P500 -> M114
     park_idx = fake_parked.written.index("G1 X0 Y0 Z50 F3000")
-    assert fake_parked.written[park_idx - 1 : park_idx + 4] == [
+    assert fake_parked.written[park_idx - 2 : park_idx + 4] == [
         "G90",
+        "M83",
         "G1 X0 Y0 Z50 F3000",
         "M400",
         "G4 P500",

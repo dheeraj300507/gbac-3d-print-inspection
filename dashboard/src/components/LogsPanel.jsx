@@ -23,6 +23,17 @@ export function LogsPanel({ logs, activeLayerNum, followLatest = true }) {
   const scrollerRef = useRef(null);
   const firstActiveRowRef = useRef(null);
   const userScrolledUpRef = useRef(false);
+  const prevFollowLatestRef = useRef(followLatest);
+  const programmaticScrollRef = useRef(false);
+  const programmaticRafRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (programmaticRafRef.current !== null) {
+        cancelAnimationFrame(programmaticRafRef.current);
+      }
+    };
+  }, []);
 
   const visibleEntries = useMemo(() => {
     if (!layerOnly || activeLayerNum === null || activeLayerNum === undefined) {
@@ -32,6 +43,7 @@ export function LogsPanel({ logs, activeLayerNum, followLatest = true }) {
   }, [entries, layerOnly, activeLayerNum]);
 
   const handleScroll = () => {
+    if (programmaticScrollRef.current) return;
     const el = scrollerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -40,20 +52,44 @@ export function LogsPanel({ logs, activeLayerNum, followLatest = true }) {
 
   useEffect(() => {
     const scroller = scrollerRef.current;
+    const followJustEnabled = followLatest && !prevFollowLatestRef.current;
+    prevFollowLatestRef.current = followLatest;
+
+    if (followJustEnabled) {
+      userScrolledUpRef.current = false;
+    }
+
     if (!scroller) return;
+
+    const scrollProgrammatically = (targetTop) => {
+      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const clamped = Math.max(0, Math.min(targetTop, maxTop));
+      if (Math.abs(scroller.scrollTop - clamped) < 1) {
+        return;
+      }
+      programmaticScrollRef.current = true;
+      if (programmaticRafRef.current !== null) {
+        cancelAnimationFrame(programmaticRafRef.current);
+      }
+      scroller.scrollTop = clamped;
+      programmaticRafRef.current = requestAnimationFrame(() => {
+        programmaticRafRef.current = null;
+        programmaticScrollRef.current = false;
+      });
+    };
 
     if (followLatest && !layerOnly) {
       if (!userScrolledUpRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
+        scrollProgrammatically(scroller.scrollHeight);
       }
       return;
     }
 
     if (!layerOnly && firstActiveRowRef.current) {
       const targetTop = Math.max(0, firstActiveRowRef.current.offsetTop - scroller.offsetTop - 16);
-      scroller.scrollTop = targetTop;
+      scrollProgrammatically(targetTop);
     } else if (layerOnly) {
-      scroller.scrollTop = 0;
+      scrollProgrammatically(0);
     }
   }, [activeLayerNum, visibleEntries.length, layerOnly, followLatest]);
 

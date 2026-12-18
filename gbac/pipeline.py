@@ -232,6 +232,8 @@ class Pipeline:
                 park_x=config.park_x,
                 park_y=config.park_y,
                 park_z=config.park_z,
+                park_retract_mm=config.park_retract_mm,
+                park_standby_c=config.park_standby_c,
             )
         else:
             client = MoonrakerClient(

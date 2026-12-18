@@ -13,6 +13,7 @@ at 250000 baud):
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -26,11 +27,13 @@ _M105_HOTEND_RE = re.compile(r"\bT:\s*([-+]?\d+(?:\.\d+)?)\s*/\s*([-+]?\d+(?:\.\
 _M105_BED_RE = re.compile(r"\bB:\s*([-+]?\d+(?:\.\d+)?)\s*/\s*([-+]?\d+(?:\.\d+)?)")
 _M221_FLOW_RE = re.compile(r"\bFlow:\s*([-+]?\d+(?:\.\d+)?)%", re.IGNORECASE)
 _M220_SPEED_RE = re.compile(r"^M220\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_EXTRUDE_MODE_RE = re.compile(r"^(M82|M83)\b", re.IGNORECASE)
 _RESEND_RE = re.compile(r"\bResend:\s*(\d+)", re.IGNORECASE)
+_RESUME_PRIME_MAX_E_PER_MM = 0.05
 
 
-def parse_m114(reply: str) -> tuple[float, float, float]:
-    """Parse X, Y, Z coordinates from an M114 reply by field name only.
+def _parse_m114_xyze(reply: str) -> tuple[float, float, float, float]:
+    """Parse X, Y, Z, and optional E coordinates from an M114 reply by field name only.
 
     Marlin detail mode appends ``Count A:<steps>B:<steps> Z:<steps>`` after the
     millimeter coordinates. Everything from ``Count`` onward is ignored so the
@@ -47,8 +50,14 @@ def parse_m114(reply: str) -> tuple[float, float, float]:
             for name, value in _M114_FIELD_RE.findall(coord_part)
         }
         if "X" in fields and "Y" in fields and "Z" in fields:
-            return (fields["X"], fields["Y"], fields["Z"])
+            return (fields["X"], fields["Y"], fields["Z"], fields.get("E", 0.0))
     raise MoonrakerError(f"malformed M114 reply: {reply!r}", kind="http_error")
+
+
+def parse_m114(reply: str) -> tuple[float, float, float]:
+    """Parse X, Y, Z coordinates from an M114 reply by field name only."""
+    x, y, z, _e = _parse_m114_xyze(reply)
+    return (x, y, z)
 
 
 def parse_m105(reply: str) -> tuple[float, float, float, float]:
@@ -125,6 +134,8 @@ class SerialPrinterClient:
         park_x: float | None = None,
         park_y: float | None = None,
         park_z: float | None = None,
+        park_retract_mm: float = 1.5,
+        park_standby_c: float = 190.0,
         serial_factory: Callable[..., Any] | None = None,
         serial_port: Any = None,
     ) -> None:
@@ -138,6 +149,8 @@ class SerialPrinterClient:
         self.park_x = park_x
         self.park_y = park_y
         self.park_z = park_z
+        self.park_retract_mm = park_retract_mm
+        self.park_standby_c = park_standby_c
         self._serial_factory = serial_factory
         self._injected_port = serial_port
 
@@ -148,6 +161,8 @@ class SerialPrinterClient:
         self._is_streaming = False
         self._current_layer: int | None = None
         self._speed_factor = 1.0
+        self._relative_extrusion = False
+        self._park_resume_state: dict[str, Any] | None = None
         self._next_line_num = 1
         self._history: OrderedDict[int, str] = OrderedDict()
         self._cached_info: dict[str, Any] | None = None
@@ -258,6 +273,8 @@ class SerialPrinterClient:
                 self._send_line("M85 S0")
                 self._send_line("M221 S100")
                 self._send_line("G90")
+                self._relative_extrusion = False
+                self._park_resume_state = None
                 try:
                     flow_reply = self._send_line("M221")
                     flow_pct = parse_m221(flow_reply)
@@ -503,10 +520,13 @@ class SerialPrinterClient:
                 if not command:
                     continue
                 speed_match = _M220_SPEED_RE.match(command)
+                mode_match = _EXTRUDE_MODE_RE.match(command)
                 last_reply = self._send_line(command)
                 self._has_sent_command = True
                 if speed_match is not None:
                     self._speed_factor = round(float(speed_match.group(1)) / 100.0, 4)
+                if mode_match is not None:
+                    self._relative_extrusion = mode_match.group(1).upper() == "M83"
             return last_reply
 
     def pause(self) -> str:
@@ -517,6 +537,72 @@ class SerialPrinterClient:
     def resume(self) -> str:
         with self._lock:
             self._is_paused = False
+            resume_state = self._park_resume_state
+            self._park_resume_state = None
+            if resume_state is None:
+                return "ok"
+            self._ensure_open()
+            pre_x, pre_y = resume_state["xy"]
+            pre_z = resume_state["z"]
+            retract_mm = float(resume_state["retract_mm"])
+            pre_e = float(resume_state["pre_e"])
+            restore_temp = float(resume_state["hotend_target"])
+
+            if restore_temp > 0:
+                self._send_line(f"M109 S{restore_temp:g}")
+
+            cur_x, cur_y, _cur_z, _cur_e = _parse_m114_xyze(self._send_line("M114"))
+            dx = pre_x - cur_x
+            dy = pre_y - cur_y
+            travel_dist = math.hypot(dx, dy)
+
+            self._send_line("G90")
+            if self._relative_extrusion:
+                self._send_line("M83")
+
+            if retract_mm <= 0:
+                if pre_z is not None:
+                    self._send_line(f"G1 X{pre_x:g} Y{pre_y:g} Z{pre_z:g} F3000")
+                else:
+                    self._send_line(f"G1 X{pre_x:g} Y{pre_y:g} F3000")
+                self._send_line("M400")
+                return "ok"
+
+            prime_travel = min(retract_mm, travel_dist * _RESUME_PRIME_MAX_E_PER_MM)
+            remainder = max(0.0, retract_mm - prime_travel)
+            cur_e = pre_e - retract_mm
+
+            def _e_arg(delta: float) -> str:
+                nonlocal cur_e
+                cur_e += delta
+                val = delta if self._relative_extrusion else cur_e
+                return f"{round(val, 4):g}"
+
+            cmd = (
+                f"G1 X{pre_x:g} Y{pre_y:g} Z{pre_z:g}"
+                if pre_z is not None
+                else f"G1 X{pre_x:g} Y{pre_y:g}"
+            )
+            if prime_travel > 1e-6:
+                cmd += f" E{_e_arg(prime_travel)}"
+            cmd += " F3000"
+            self._send_line(cmd)
+
+            if remainder > 1e-6:
+                ux, uy = (
+                    (dx / travel_dist, dy / travel_dist)
+                    if travel_dist > 1e-6
+                    else (1.0, 0.0)
+                )
+                step = max(0.5, (remainder / _RESUME_PRIME_MAX_E_PER_MM) / 2.0)
+                half1 = remainder / 2.0
+                half2 = remainder - half1
+                wx = round(pre_x + ux * step, 4)
+                wy = round(pre_y + uy * step, 4)
+                self._send_line(f"G1 X{wx:g} Y{wy:g} E{_e_arg(half1)} F1800")
+                self._send_line(f"G1 X{pre_x:g} Y{pre_y:g} E{_e_arg(half2)} F1800")
+
+            self._send_line("M400")
             return "ok"
 
     def cancel(self) -> str:
@@ -569,12 +655,35 @@ class SerialPrinterClient:
     def park_and_settle(
         self, park_xyz: tuple[float, float, float | None] | None = None
     ) -> tuple[float, float, float]:
-        """Park (if configured), sync motion, settle 500 ms, and read M114."""
+        """Retract/standby when hot, park (if configured), sync motion, settle 500 ms, and read M114."""
         with self._lock:
             self._ensure_open()
             coords = park_xyz if park_xyz is not None else self.park_coords
             if coords is not None:
+                pre_x, pre_y, pre_z, pre_e = _parse_m114_xyze(self._send_line("M114"))
+                _, pre_hotend_target, _, _ = parse_m105(self._send_line("M105"))
+                if pre_hotend_target > 0:
+                    if self.park_retract_mm > 0:
+                        retract_cmd = (
+                            f"G1 E-{self.park_retract_mm:g} F1800"
+                            if self._relative_extrusion
+                            else f"G1 E{pre_e - self.park_retract_mm:g} F1800"
+                        )
+                        self._send_line(retract_cmd)
+                    if self.park_standby_c > 0 and pre_hotend_target > self.park_standby_c:
+                        self._send_line(f"M104 S{self.park_standby_c:g}")
+                    self._park_resume_state = {
+                        "xy": (pre_x, pre_y),
+                        "z": pre_z if (len(coords) >= 3 and coords[2] is not None) else None,
+                        "pre_e": pre_e,
+                        "retract_mm": self.park_retract_mm,
+                        "hotend_target": pre_hotend_target,
+                    }
+                else:
+                    self._park_resume_state = None
                 self._send_line("G90")
+                if self._relative_extrusion:
+                    self._send_line("M83")
                 if len(coords) >= 3 and coords[2] is not None:
                     self._send_line(
                         f"G1 X{coords[0]:g} Y{coords[1]:g} Z{coords[2]:g} F3000"

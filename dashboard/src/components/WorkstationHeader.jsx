@@ -98,26 +98,68 @@ export function WorkstationHeader({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-          {runsList.length > 0 && (
-            <div className="flex items-center gap-2">
-              <label htmlFor="gbac-run-select" className="sr-only">
-                Select recorded run
-              </label>
-              <select
-                id="gbac-run-select"
-                value={run?.run_id ?? ""}
-                onChange={(e) => onSelectRun(e.target.value)}
-                translate="no"
-                className="font-mono-tabular max-w-[230px] cursor-pointer truncate rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:border-sky-400/60"
-              >
-                {runsList.map((entry) => (
-                  <option key={entry.run_id} value={entry.run_id}>
-                    {entry.run_id} ({entry.frames_recorded ? "frames" : "no frames"})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          {runsList.length > 0 && (() => {
+            const isAuditCorrupt = (entry) =>
+              Boolean(
+                entry?.audit_truncated ||
+                  (typeof entry?.corrupt_lines === "number" && entry.corrupt_lines > 0) ||
+                  entry?.final_outcome === "corrupt"
+              );
+            const selectedEntry = runsList.find((entry) => entry.run_id === run?.run_id) ?? null;
+            const selectedHasAuditWarning =
+              Boolean(run?.audit_truncated) || isAuditCorrupt(selectedEntry);
+
+            return (
+              <div className="flex items-center gap-2">
+                <label htmlFor="gbac-run-select" className="sr-only">
+                  Select recorded run
+                </label>
+                <select
+                  id="gbac-run-select"
+                  value={run?.run_id ?? ""}
+                  onChange={(e) => onSelectRun(e.target.value)}
+                  translate="no"
+                  className={cn(
+                    "font-mono-tabular max-w-[260px] cursor-pointer truncate rounded-md border px-2.5 py-1.5 text-[12px] transition-colors",
+                    selectedHasAuditWarning
+                      ? "border-amber-500/40 bg-amber-500/12 text-amber-200 hover:border-amber-400/70"
+                      : "border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:border-sky-400/60"
+                  )}
+                >
+                  {runsList.map((entry) => {
+                    const auditWarning = isAuditCorrupt(entry);
+                    const corruptCount =
+                      typeof entry.corrupt_lines === "number" && entry.corrupt_lines > 0
+                        ? entry.corrupt_lines
+                        : null;
+                    const frameTag = entry.frames_recorded ? "frames" : "no frames";
+                    const warningTag = auditWarning
+                      ? corruptCount !== null
+                        ? ` · ⚠ ${corruptCount} corrupt`
+                        : " · ⚠ corrupt audit"
+                      : "";
+
+                    return (
+                      <option
+                        key={entry.run_id}
+                        value={entry.run_id}
+                        className={auditWarning ? "bg-amber-950 text-amber-200" : undefined}
+                        title={
+                          auditWarning
+                            ? `Truncated/corrupt audit.jsonl (${corruptCount ?? "unknown"} line(s) skipped)`
+                            : undefined
+                        }
+                      >
+                        {auditWarning ? "⚠ " : ""}
+                        {entry.run_id} ({frameTag}
+                        {warningTag})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            );
+          })()}
 
           {showLayerProgress && activeLayer && (
             <div className="flex min-w-[180px] flex-col gap-1.5">

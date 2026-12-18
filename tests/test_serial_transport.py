@@ -130,7 +130,7 @@ class FakeMarlinSerial:
                 b"Cap:EMERGENCY_PARSER:0\n",
                 b"ok\n",
             ]
-        if family == "M104":
+        if family in ("M104", "M109"):
             for tok in text.split()[1:]:
                 if tok.upper().startswith("S"):
                     self.hotend_target = float(tok[1:])
@@ -637,3 +637,190 @@ def test_serial_state_reports_unknown_when_idle_and_paused_when_paused() -> None
     resumed_st = client.state()
     assert resumed_st.state == "unknown"
     assert resumed_st.is_paused is False
+
+
+def test_park_and_settle_preserves_m83_and_respects_m82() -> None:
+    fake = FakeMarlinSerial()
+    client = SerialPrinterClient(
+        "COM8", park_x=20.0, park_y=20.0, serial_port=fake
+    )
+    client.open()
+
+    client.gcode_script("M83")
+    start = len(fake.written)
+    client.park_and_settle()
+    assert fake.written[start:] == [
+        "M114",
+        "M105",
+        "G90",
+        "M83",
+        "G1 X20 Y20 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+    ]
+
+    client.gcode_script("M82")
+    start = len(fake.written)
+    client.park_and_settle()
+    assert fake.written[start:] == [
+        "M114",
+        "M105",
+        "G90",
+        "G1 X20 Y20 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+    ]
+
+
+def test_park_retract_standby_and_resume_restore_prime_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Config defaults and .env overrides for GBAC_PARK_RETRACT_MM & GBAC_PARK_STANDBY_C
+    monkeypatch.delenv("GBAC_PARK_RETRACT_MM", raising=False)
+    monkeypatch.delenv("GBAC_PARK_STANDBY_C", raising=False)
+    default_cfg = from_env(env_file=None)
+    assert default_cfg.park_retract_mm == pytest.approx(1.5)
+    assert default_cfg.park_standby_c == pytest.approx(190.0)
+
+    monkeypatch.setenv("GBAC_PARK_RETRACT_MM", "2.0")
+    monkeypatch.setenv("GBAC_PARK_STANDBY_C", "185")
+    custom_cfg = from_env(env_file=None)
+    assert custom_cfg.park_retract_mm == pytest.approx(2.0)
+    assert custom_cfg.park_standby_c == pytest.approx(185.0)
+
+    # 2. Relative extrusion (M83): retract, standby, park -> restore M109, prime during travel back
+    fake_rel = FakeMarlinSerial()
+    client_rel = SerialPrinterClient("COM8", park_x=20.0, park_y=20.0, serial_port=fake_rel)
+    client_rel.open()
+    fake_rel.x = 165.0
+    fake_rel.y = 155.0
+    fake_rel.z = 0.2
+    fake_rel.e = 0.0
+    fake_rel.hotend_temp = 210.0
+    client_rel.gcode_script("M109 S210\nM83")
+
+    start = len(fake_rel.written)
+    pos = client_rel.park_and_settle()
+    assert pos == (20.0, 20.0, 0.2)
+    client_rel.resume()
+    seq_rel = fake_rel.written[start:]
+
+    assert seq_rel == [
+        "M114",
+        "M105",
+        "G1 E-1.5 F1800",
+        "M104 S190",
+        "G90",
+        "M83",
+        "G1 X20 Y20 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+        "M109 S210",
+        "M114",
+        "G90",
+        "M83",
+        "G1 X165 Y155 E1.5 F3000",
+        "M400",
+    ]
+
+    # 3. Absolute extrusion (M82): retract (E - 1.5), standby, park -> restore, prime during travel back (E)
+    fake_abs = FakeMarlinSerial()
+    client_abs = SerialPrinterClient("COM8", park_x=20.0, park_y=20.0, serial_port=fake_abs)
+    client_abs.open()
+    fake_abs.x = 150.0
+    fake_abs.y = 160.0
+    fake_abs.z = 0.4
+    fake_abs.e = 12.5
+    fake_abs.hotend_temp = 210.0
+    client_abs.gcode_script("M109 S210\nM82")
+
+    start_abs = len(fake_abs.written)
+    client_abs.park_and_settle()
+    client_abs.resume()
+    seq_abs = fake_abs.written[start_abs:]
+
+    assert seq_abs == [
+        "M114",
+        "M105",
+        "G1 E11 F1800",
+        "M104 S190",
+        "G90",
+        "G1 X20 Y20 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+        "M109 S210",
+        "M114",
+        "G90",
+        "G1 X150 Y160 E12.5 F3000",
+        "M400",
+    ]
+
+    # 4. Short travel too short to absorb full 1.5mm prime -> finishes remainder along path (M83 & M82)
+    fake_short_rel = FakeMarlinSerial()
+    client_short_rel = SerialPrinterClient("COM8", park_x=150.0, park_y=150.0, serial_port=fake_short_rel)
+    client_short_rel.open()
+    fake_short_rel.x = 160.0
+    fake_short_rel.y = 150.0
+    fake_short_rel.z = 0.4
+    fake_short_rel.hotend_temp = 210.0
+    client_short_rel.gcode_script("M109 S210\nM83")
+
+    start_sr = len(fake_short_rel.written)
+    client_short_rel.park_and_settle()
+    client_short_rel.resume()
+    assert fake_short_rel.written[start_sr:] == [
+        "M114",
+        "M105",
+        "G1 E-1.5 F1800",
+        "M104 S190",
+        "G90",
+        "M83",
+        "G1 X150 Y150 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+        "M109 S210",
+        "M114",
+        "G90",
+        "M83",
+        "G1 X160 Y150 E0.5 F3000",
+        "G1 X170 Y150 E0.5 F1800",
+        "G1 X160 Y150 E0.5 F1800",
+        "M400",
+    ]
+
+    fake_short_abs = FakeMarlinSerial()
+    client_short_abs = SerialPrinterClient("COM8", park_x=150.0, park_y=150.0, serial_port=fake_short_abs)
+    client_short_abs.open()
+    fake_short_abs.x = 160.0
+    fake_short_abs.y = 150.0
+    fake_short_abs.z = 0.4
+    fake_short_abs.e = 12.5
+    fake_short_abs.hotend_temp = 210.0
+    client_short_abs.gcode_script("M109 S210\nM82")
+
+    start_sa = len(fake_short_abs.written)
+    client_short_abs.park_and_settle()
+    client_short_abs.resume()
+    assert fake_short_abs.written[start_sa:] == [
+        "M114",
+        "M105",
+        "G1 E11 F1800",
+        "M104 S190",
+        "G90",
+        "G1 X150 Y150 F3000",
+        "M400",
+        "G4 P500",
+        "M114",
+        "M109 S210",
+        "M114",
+        "G90",
+        "G1 X160 Y150 E11.5 F3000",
+        "G1 X170 Y150 E12 F1800",
+        "G1 X160 Y150 E12.5 F1800",
+        "M400",
+    ]

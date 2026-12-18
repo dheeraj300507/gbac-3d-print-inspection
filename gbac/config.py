@@ -164,6 +164,8 @@ class RunConfig:
     park_x: float | None = None
     park_y: float | None = None
     park_z: float | None = None
+    park_retract_mm: float = 1.5
+    park_standby_c: float = 190.0
     endpoint: Endpoint = field(default_factory=Endpoint)
     camera: CameraConfig = field(default_factory=CameraConfig)
     job: Job = field(
@@ -213,6 +215,10 @@ class RunConfig:
             raise ConfigError("serial_boot_drain_s must be non-negative")
         if self.first_capture_layer < 1:
             raise ConfigError("first_capture_layer must be at least 1")
+        if self.park_retract_mm < 0:
+            raise ConfigError("park_retract_mm must be non-negative")
+        if self.park_standby_c < 0:
+            raise ConfigError("park_standby_c must be non-negative")
         if self.inspect_every_layers < 1:
             raise ConfigError("inspect_every_layers must be at least 1")
 
@@ -373,6 +379,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
     park_x = float(park_x_raw) if park_x_raw is not None else None
     park_y = float(park_y_raw) if park_y_raw is not None else None
     park_z = float(park_z_raw) if park_z_raw is not None else None
+    park_retract_mm = _env_float(dotenv, "GBAC_PARK_RETRACT_MM", 1.5)
+    park_standby_c = _env_float(dotenv, "GBAC_PARK_STANDBY_C", 190.0)
     raw_gcode = _lookup(dotenv, "GCODE_FILE")
     if "GCODE_FILE" in os.environ or "GCODE_FILE" in dotenv:
         if not raw_gcode or raw_gcode.lower() in ("none", "null"):
@@ -415,6 +423,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         park_x=park_x,
         park_y=park_y,
         park_z=park_z,
+        park_retract_mm=park_retract_mm,
+        park_standby_c=park_standby_c,
         endpoint=Endpoint(
             url=_lookup(dotenv, "MOONRAKER_URL", "http://127.0.0.1:7125")
             or "http://127.0.0.1:7125",

@@ -110,8 +110,8 @@ export function classifyVisionStatus(vision, gate) {
     return {
       kind: "missing",
       label: "Not recorded",
-      badgeText: "No vision result",
-      verdictTag: "NOT RECORDED",
+      badgeText: "UNKNOWN",
+      verdictTag: "UNKNOWN",
       isPass: false,
       isFail: false,
     };
@@ -121,7 +121,7 @@ export function classifyVisionStatus(vision, gate) {
       kind: "parse_failed",
       label: "Parse failed (unassessable)",
       badgeText: "PARSE FAILED",
-      verdictTag: gate?.route ? String(gate.route).toUpperCase() : "PARSE FAILED",
+      verdictTag: "PARSE FAILED",
       isPass: false,
       isFail: true,
     };
