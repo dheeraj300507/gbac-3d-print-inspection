@@ -45,8 +45,8 @@ from .moonraker import HttpTransport, MoonrakerClient, MoonrakerError, PrinterSt
 from .mock_transport import MockTransport
 from .planner import CannedPlanner, FixPlan, HttpPlanner
 from .printer_client import PrinterClient
+from .print_job import PrintJob
 from .serial_transport import SerialPrinterClient
-from .stream_runner import StreamRunner
 from .supervisor import (
     Decision,
     HumanFlag,
@@ -118,6 +118,7 @@ class Pipeline:
         run_id: str,
         history: RepairHistoryStore | None = None,
         guard: Any = None,
+        print_job: PrintJob | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -133,6 +134,7 @@ class Pipeline:
         self.audit = audit
         self.envelope = envelope
         self.run_id = run_id
+        self.print_job = print_job
         self.history = history or RepairHistoryStore(
             config.history_path or (Path(config.runs_dir) / "repair_history.db")
         )
@@ -217,6 +219,7 @@ class Pipeline:
             )
         printer_backend = config.resolved_printer
         client: PrinterClient
+        print_job: PrintJob | None = None
         if printer_backend == "mock":
             client = MoonrakerClient(MockTransport())
         elif printer_backend == "serial":
@@ -235,6 +238,7 @@ class Pipeline:
                 park_retract_mm=config.park_retract_mm,
                 park_standby_c=config.park_standby_c,
             )
+            print_job = PrintJob(client, config)
         else:
             client = MoonrakerClient(
                 HttpTransport(config.endpoint.url, config.endpoint.timeout_s)
@@ -354,6 +358,7 @@ class Pipeline:
             envelope=envelope,
             run_id=run_id,
             history=history,
+            print_job=print_job,
         )
 
     # -- one cycle ----------------------------------------------------------
@@ -487,7 +492,7 @@ class Pipeline:
     def _run_serial(self, *, max_layer: int | None = None) -> dict[str, Any]:
         if self.config.gcode_path is None:
             raise ConfigError("serial backend requires GCODE_FILE (config.gcode_path)")
-        runner = StreamRunner(self.client, self.config)
+        runner = self.print_job or PrintJob(self.client, self.config)
 
         def _on_capture_window(layer: int) -> dict[str, Any]:
             before_execs = len(self.state["executions"])
@@ -517,9 +522,9 @@ class Pipeline:
                 "stop_streaming": decision_is_human and has_safety_or_rollback,
             }
 
-        stream_result = runner.stream(
+        stream_result = runner.run(
             self.config.gcode_path,
-            capture_callback=_on_capture_window,
+            inspect_callback=_on_capture_window,
             max_layer=max_layer,
         )
         self.state["stream"] = stream_result.to_dict()

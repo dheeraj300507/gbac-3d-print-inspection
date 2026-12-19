@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
-MODES = ("mock", "dryrun", "live", "software_loop")
+MODES = ("mock", "dryrun", "live", "software_loop", "serial")
 PRINTERS = ("moonraker", "serial", "mock")
 
 # PROVISIONAL per-region 3-step delta_roughness tolerance mapping from the 8x
@@ -233,6 +233,8 @@ class RunConfig:
         """Selected printer backend, defaulting to today's mode-based behaviour."""
         if self.mode in ("mock", "software_loop"):
             return "mock"
+        if self.mode == "serial":
+            return "serial"
         if self.printer is not None:
             return self.printer
         return "moonraker"
