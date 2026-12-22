@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .config import ConfigError, from_env
+
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _RUNS_LIST_RE = re.compile(r"^/api/runs/?$")
@@ -46,14 +48,128 @@ def _validate_run_dir(runs_dir: Path, run_id: str) -> Path:
     return candidate
 
 
-def _read_audit(audit_path: Path) -> list[dict[str, Any]]:
+_M221_CMD_RE = re.compile(r"^M221\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_M220_CMD_RE = re.compile(r"^M220\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_M104_CMD_RE = re.compile(r"^M104\b.*\bS\s*([-+]?\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+def _read_audit_safe(audit_path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Read audit.jsonl line-by-line, skipping truncated/corrupt JSON lines."""
     records: list[dict[str, Any]] = []
+    corrupt_lines = 0
     with open(audit_path, "r", encoding="utf-8") as handle:
         for line in handle:
             text = line.strip()
-            if text:
-                records.append(json.loads(text))
+            if not text:
+                continue
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                corrupt_lines += 1
+                continue
+            if isinstance(parsed, dict):
+                records.append(parsed)
+            else:
+                corrupt_lines += 1
+    return records, corrupt_lines
+
+
+def _read_audit(audit_path: Path) -> list[dict[str, Any]]:
+    records, _ = _read_audit_safe(audit_path)
     return records
+
+
+def _parse_commanded_targets(commands: list[str]) -> dict[str, float]:
+    """Extract commanded parameter targets (flow_pct, speed_pct, hotend_target_c)."""
+    targets: dict[str, float] = {}
+    for raw in commands:
+        cmd = str(raw).split(";", 1)[0].strip()
+        if m := _M221_CMD_RE.match(cmd):
+            targets["flow_pct"] = float(m.group(1))
+        elif m := _M220_CMD_RE.match(cmd):
+            targets["speed_pct"] = float(m.group(1))
+        elif m := _M104_CMD_RE.match(cmd):
+            targets["hotend_target_c"] = float(m.group(1))
+    return targets
+
+
+def _evaluate_readback(
+    commands: list[str],
+    state: dict[str, Any] | None,
+    *,
+    source: str,
+    observed_layer: int | None,
+) -> dict[str, Any]:
+    commanded = _parse_commanded_targets(commands)
+    if not commanded:
+        return {
+            "commanded": {},
+            "source": "not_recorded",
+            "layer": observed_layer,
+            "observed": {},
+            "status": "no_targets",
+        }
+    if not isinstance(state, dict):
+        return {
+            "commanded": commanded,
+            "source": "not_recorded",
+            "layer": observed_layer,
+            "observed": {},
+            "status": "not_recorded",
+        }
+
+    observed: dict[str, float] = {}
+    mismatches: list[str] = []
+    checked = 0
+
+    if "flow_pct" in commanded:
+        ext = state.get("extrude_factor")
+        if isinstance(ext, (int, float)):
+            obs_flow = round(float(ext) * 100.0, 2)
+            observed["flow_pct"] = obs_flow
+            checked += 1
+            if abs(obs_flow - commanded["flow_pct"]) > 0.5:
+                mismatches.append(
+                    f"flow commanded {commanded['flow_pct']:g}%, observed {obs_flow:g}%"
+                )
+
+    if "speed_pct" in commanded:
+        spd = state.get("speed_factor")
+        if isinstance(spd, (int, float)):
+            obs_speed = round(float(spd) * 100.0, 2)
+            observed["speed_pct"] = obs_speed
+            checked += 1
+            if abs(obs_speed - commanded["speed_pct"]) > 0.5:
+                mismatches.append(
+                    f"speed commanded {commanded['speed_pct']:g}%, observed {obs_speed:g}%"
+                )
+
+    if "hotend_target_c" in commanded:
+        ht = state.get("hotend_target")
+        if isinstance(ht, (int, float)):
+            obs_ht = round(float(ht), 2)
+            observed["hotend_target_c"] = obs_ht
+            checked += 1
+            if abs(obs_ht - commanded["hotend_target_c"]) > 0.5:
+                mismatches.append(
+                    f"hotend target commanded {commanded['hotend_target_c']:g}°C, observed {obs_ht:g}°C"
+                )
+
+    if checked == 0:
+        status = "not_recorded"
+    elif mismatches:
+        status = "mismatch"
+    else:
+        status = "verified"
+
+    return {
+        "commanded": commanded,
+        "source": source,
+        "layer": observed_layer,
+        "observed": observed,
+        "mismatches": mismatches,
+        "status": status,
+    }
 
 
 def _infer_job_context(payload: dict[str, Any]) -> bool | None:
@@ -164,8 +280,63 @@ def _extract_outcome(
     return "incomplete"
 
 
+def _runtime_provenance() -> dict[str, Any]:
+    """Read current backend run mode, planner configuration, and envelope metadata."""
+    try:
+        cfg = from_env()
+        mode = cfg.mode
+        resolved_printer = cfg.resolved_printer
+        planner_url = cfg.planner.base_url or cfg.llm_base_url
+        planner_url_configured = bool(planner_url)
+        planner_model = (
+            (cfg.planner.model or cfg.planner_model) if planner_url_configured else None
+        )
+        verifier_tolerance_provisional = cfg.is_provisional_tolerance
+        guard_threshold = cfg.guard_threshold
+        envelope_path = cfg.envelope_path
+        transport: str | None = (
+            "serial"
+            if resolved_printer == "serial"
+            else (
+                "mock"
+                if resolved_printer == "mock" or mode in ("mock", "software_loop")
+                else ("http" if mode else None)
+            )
+        )
+    except (ConfigError, OSError, ValueError):
+        mode = None
+        planner_url_configured = False
+        planner_model = None
+        verifier_tolerance_provisional = True
+        guard_threshold = None
+        envelope_path = Path("configs/envelope.json")
+        transport = None
+
+    envelope_version: str | None = None
+    envelope_status: str | None = None
+    try:
+        raw_env = json.loads(Path(envelope_path).read_text(encoding="utf-8"))
+        envelope_version = raw_env.get("version")
+        envelope_status = raw_env.get("status")
+    except (OSError, ValueError):
+        envelope_status = (
+            "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off."
+        )
+
+    return {
+        "mode": mode,
+        "planner_url_configured": planner_url_configured,
+        "planner_model": planner_model,
+        "transport": transport,
+        "envelope_version": envelope_version,
+        "envelope_status": envelope_status,
+        "verifier_tolerance_provisional": verifier_tolerance_provisional,
+        "guard_threshold": guard_threshold,
+    }
+
+
 def _summarize_run(run_dir: Path) -> dict[str, Any]:
-    records = _read_audit(run_dir / "audit.jsonl")
+    records, corrupt_lines = _read_audit_safe(run_dir / "audit.jsonl")
     run_id = run_dir.name
     started_at = records[0].get("ts") if records else None
     mode = records[0].get("mode") if records else None
@@ -201,6 +372,14 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
     vision_model = (
         summary_payload.get("vision_model") if summary_payload else None
     )
+    guard_source: str | None = (
+        summary_payload.get("guard_source") if summary_payload else None
+    )
+    guard_threshold: Any = (
+        summary_payload.get("guard_threshold")
+        if summary_payload and "guard_threshold" in summary_payload
+        else None
+    )
     for rec in records:
         ev = rec.get("event")
         payload = rec.get("payload") or {}
@@ -208,6 +387,15 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
             vmodel = payload.get("model") or rec.get("model")
             if vmodel:
                 vision_model = str(vmodel)
+        elif ev in ("guard_blocked", "guard_passed"):
+            if guard_source is None:
+                guard_source = (
+                    "scripted_mock_guard"
+                    if payload.get("reason") == "scripted_mock_guard"
+                    else "measurement_guard"
+                )
+            if guard_threshold is None and payload.get("threshold_used") is not None:
+                guard_threshold = payload.get("threshold_used")
         elif ev == "plan_proposed":
             pmodel = payload.get("model") or rec.get("model")
             if planner_model is None and pmodel:
@@ -216,14 +404,29 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
                 if payload.get("source"):
                     planner_source = str(payload["source"])
                 elif pmodel == "canned":
-                    planner_source = "scripted"
+                    planner_source = "canned" if mode == "mock" else "scripted"
                 elif pmodel:
                     planner_source = "remote"
+    if mode == "mock" and planner_source in (None, "scripted") and planner_model == "canned":
+        planner_source = "canned"
+
+    run_source = (
+        summary_payload.get("run_source")
+        if summary_payload and summary_payload.get("run_source") is not None
+        else ("canned" if mode == "mock" else mode)
+    )
+    transport = (
+        summary_payload.get("transport")
+        if summary_payload and summary_payload.get("transport") is not None
+        else ("mock" if mode in ("mock", "software_loop") else ("http" if mode else None))
+    )
 
     return {
         "run_id": run_id,
         "started_at": started_at,
         "mode": mode,
+        "run_source": run_source,
+        "transport": transport,
         "software_loop": mode == "software_loop"
         or bool(summary_payload and summary_payload.get("software_loop")),
         "no_printer": mode in ("mock", "software_loop")
@@ -234,11 +437,22 @@ def _summarize_run(run_dir: Path) -> dict[str, Any]:
         "vision_model": vision_model,
         "planner_source": planner_source,
         "planner_model": planner_model,
+        "planner_url_configured": (
+            summary_payload.get("planner_url_configured")
+            if summary_payload and "planner_url_configured" in summary_payload
+            else (planner_source == "remote")
+        ),
+        "guard_threshold": guard_threshold,
+        "guard_source": guard_source or (
+            "scripted_mock_guard" if mode == "mock" else None
+        ),
         "layer_count": layer_count,
         "defect_classes": sorted(defects),
         "final_outcome": _extract_outcome(records, summary_payload),
         "frames_recorded": _run_has_recorded_frames(run_dir, summary_payload),
         "has_ground_truth": (run_dir / "ground_truth.json").is_file(),
+        "corrupt_lines": corrupt_lines,
+        "audit_truncated": corrupt_lines > 0,
     }
 
 
@@ -249,12 +463,156 @@ def list_runs(runs_dir: Path) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for entry in runs_dir.iterdir():
         if entry.is_dir() and (entry / "audit.jsonl").is_file():
-            summaries.append(_summarize_run(entry))
+            try:
+                summaries.append(_summarize_run(entry))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                summaries.append(
+                    {
+                        "run_id": entry.name,
+                        "started_at": None,
+                        "mode": None,
+                        "run_source": None,
+                        "transport": None,
+                        "software_loop": False,
+                        "no_printer": False,
+                        "vision_source": None,
+                        "vision_model": None,
+                        "planner_source": None,
+                        "planner_model": None,
+                        "planner_url_configured": False,
+                        "guard_threshold": None,
+                        "guard_source": None,
+                        "layer_count": 0,
+                        "defect_classes": [],
+                        "final_outcome": "corrupt",
+                        "frames_recorded": False,
+                        "has_ground_truth": False,
+                        "corrupt_lines": 1,
+                        "audit_truncated": True,
+                        "error": str(exc),
+                    }
+                )
     summaries.sort(
         key=lambda item: (item.get("started_at") or "", item["run_id"]),
         reverse=True,
     )
     return summaries
+
+
+def _format_audit_log_entry(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """Format a single audit.jsonl record into a concise, read-only log line."""
+    ev = rec.get("event")
+    if ev == "llm_exchange":
+        return None
+    payload = rec.get("payload") or {}
+    layer = rec.get("layer")
+    ts = rec.get("ts")
+    stage = rec.get("stage")
+    tag = "SYS"
+    message = str(ev or "event")
+
+    if ev == "layer_captured":
+        tag = "CAM"
+        top = (payload.get("images") or {}).get("top") or {}
+        src = top.get("source") or "none"
+        state = payload.get("state") or {}
+        parts = [f"Layer {layer} captured (source={src})"]
+        if state.get("hotend_temperature") is not None:
+            parts.append(f"nozzle {state['hotend_temperature']}°C")
+        if state.get("bed_temperature") is not None:
+            parts.append(f"bed {state['bed_temperature']}°C")
+        message = " · ".join(parts)
+    elif ev == "vision_result":
+        tag = "VLM"
+        model = payload.get("model") or rec.get("model") or "vision"
+        if payload.get("parse_ok"):
+            rep = payload.get("report") or {}
+            cls = rep.get("primary_class") or "unknown"
+            sev = rep.get("severity") or "unknown"
+            conf = rep.get("confidence") or "unknown"
+            lat = payload.get("latency_ms")
+            lat_str = f", {lat} ms" if lat is not None else ""
+            message = f"Vision ({model}): {cls} · severity={sev}, confidence={conf}{lat_str}"
+        else:
+            err = payload.get("failure_reason") or payload.get("parse_error") or payload.get("error") or "unparseable"
+            message = f"Vision ({model}) failed: {err}"
+    elif ev == "gate_verdict":
+        tag = "GATE"
+        route = payload.get("route") or "unknown"
+        reason = payload.get("reason") or ""
+        message = f"Gate route={route}" + (f" ({reason})" if reason else "")
+    elif ev in ("guard_passed", "guard_blocked"):
+        tag = "GUARD"
+        verb = "passed" if ev == "guard_passed" else "blocked"
+        reason = payload.get("reason") or ""
+        thresh = payload.get("threshold_used")
+        extra = f", threshold={thresh}" if thresh is not None else ""
+        message = f"Guard {verb}: {reason}{extra}"
+    elif ev == "plan_proposed":
+        tag = "LLM"
+        model = payload.get("model") or rec.get("model") or "planner"
+        decision = payload.get("decision") or "unknown"
+        cmds = payload.get("commands") or []
+        cmd_str = f" [{', '.join(cmds)}]" if cmds else ""
+        message = f"Planner ({model}) decision={decision}{cmd_str}"
+    elif ev in ("command_validated", "command_rejected"):
+        tag = "VAL"
+        if payload.get("allowed"):
+            message = "Validator allowed proposed commands"
+        else:
+            rule = payload.get("failed_rule") or "rule"
+            reason = payload.get("failed_reason") or "rejected"
+            message = f"Validator rejected ({rule}): {reason}"
+    elif ev == "command_sent":
+        tag = "CMD"
+        cmd = payload.get("command") or ""
+        ok = payload.get("ok")
+        message = f"Executed {cmd}" + (f" (ok={ok})" if ok is not None else "")
+    elif ev == "command_withheld":
+        tag = "CMD"
+        cmds = payload.get("commands") or []
+        message = f"Withheld in dryrun: {', '.join(cmds) if cmds else 'none'}"
+    elif ev == "fix_verified":
+        tag = "VER"
+        verdict = payload.get("verdict") or "unknown"
+        before_l = payload.get("before_layer")
+        after_l = payload.get("after_layer")
+        score = payload.get("score")
+        score_str = f", score={score}" if score is not None else ""
+        message = f"Verifier {verdict} (L{before_l}→L{after_l}{score_str})"
+    elif ev == "fix_rolled_back":
+        tag = "WARN"
+        reason = payload.get("reason") or "non-better verification"
+        message = f"Rolled back fix: {reason}"
+    elif ev == "human_flagged":
+        tag = "WARN"
+        reason = payload.get("reason") or payload.get("code") or "flagged"
+        message = f"Human flag raised: {reason}"
+    elif ev in ("print_paused", "print_resumed", "print_stopped"):
+        tag = "SYS"
+        action = ev.replace("print_", "")
+        reason = payload.get("reason") or ""
+        message = f"Print {action}" + (f": {reason}" if reason else "")
+    elif ev == "supervisor_decision":
+        tag = "SYS"
+        nxt = payload.get("next") or "unknown"
+        code = payload.get("reason_code") or payload.get("reason") or ""
+        message = f"Supervisor -> {nxt}" + (f" ({code})" if code else "")
+    elif ev == "run_finished":
+        tag = "INFO"
+        inspected = len(payload.get("layers_inspected") or [])
+        sent = payload.get("commands_sent", 0)
+        flags = payload.get("human_flags", 0)
+        message = f"Run finished · {inspected} layers inspected, {sent} commands sent, {flags} human flags"
+
+    return {
+        "ts": ts,
+        "layer": layer,
+        "stage": stage,
+        "event": ev,
+        "tag": tag,
+        "message": message,
+    }
 
 
 def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
@@ -266,6 +624,7 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
 
     summary_payload: dict[str, Any] | None = None
     layers_map: dict[int, dict[str, Any]] = {}
+    logs: list[dict[str, Any]] = []
 
     def ensure_layer(layer_num: int) -> dict[str, Any]:
         if layer_num not in layers_map:
@@ -290,6 +649,9 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
     for rec in records:
         ev = rec.get("event")
         payload = rec.get("payload") or {}
+        formatted_log = _format_audit_log_entry(rec)
+        if formatted_log is not None:
+            logs.append(formatted_log)
         if ev == "run_finished":
             summary_payload = payload
             continue
@@ -368,7 +730,11 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             pmodel = payload.get("model") or rec.get("model")
             psource = payload.get("source")
             if psource is None:
-                psource = "scripted" if pmodel == "canned" else ("remote" if pmodel else None)
+                psource = (
+                    ("canned" if summary_info.get("mode") == "mock" else "scripted")
+                    if pmodel == "canned"
+                    else ("remote" if pmodel else None)
+                )
             slot["plan"] = {
                 "plan_id": payload.get("plan_id"),
                 "decision": payload.get("decision"),
@@ -402,10 +768,14 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
                 "withheld": False,
                 "sent": [],
                 "withheld_commands": [],
+                "readback": None,
+                "readback_check": None,
             }
             cmd = payload.get("command")
             if cmd is not None:
                 exe["sent"].append(cmd)
+            if isinstance(payload.get("readback"), dict):
+                exe["readback"] = payload.get("readback")
             slot["execution"] = exe
             slot["command_sent"] = list(exe["sent"])
         elif ev == "command_withheld":
@@ -437,8 +807,36 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
             slot["human_flag"] = payload
 
     ordered_layers = [layers_map[k] for k in sorted(layers_map)]
+    for idx, layer_obj in enumerate(ordered_layers):
+        exe = layer_obj.get("execution")
+        if exe and not exe.get("withheld") and exe.get("sent"):
+            immediate_rb = exe.get("readback")
+            if isinstance(immediate_rb, dict) and immediate_rb:
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    immediate_rb,
+                    source="command_readback",
+                    observed_layer=layer_obj["layer"],
+                )
+            elif idx + 1 < len(ordered_layers):
+                next_layer = ordered_layers[idx + 1]
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    next_layer.get("printer_state"),
+                    source="next_layer_checkpoint",
+                    observed_layer=next_layer["layer"],
+                )
+            else:
+                exe["readback_check"] = _evaluate_readback(
+                    exe["sent"],
+                    None,
+                    source="not_recorded",
+                    observed_layer=None,
+                )
+
     return {
         **summary_info,
+        "runtime": _runtime_provenance(),
         "ground_truth": (
             {"layers": {str(k): v for k, v in sorted(gt.items())}}
             if gt is not None
@@ -446,6 +844,7 @@ def get_run_detail(runs_dir: Path, run_id: str) -> dict[str, Any]:
         ),
         "summary": summary_payload,
         "layers": ordered_layers,
+        "logs": logs,
     }
 
 
@@ -482,11 +881,14 @@ def compute_accuracy(runs_dir: Path) -> dict[str, Any]:
     per_class: dict[str, dict[str, Any]] = {}
 
     for run_dir in run_dirs:
-        gt = _load_ground_truth(run_dir)
-        if not gt:
+        try:
+            gt = _load_ground_truth(run_dir)
+            if not gt:
+                continue
+            records, _ = _read_audit_safe(run_dir / "audit.jsonl")
+        except (OSError, ValueError):
             continue
         runs_with_gt += 1
-        records = _read_audit(run_dir / "audit.jsonl")
         vision_by_layer: dict[int, dict[str, Any]] = {}
         for rec in records:
             if rec.get("event") == "vision_result" and rec.get("layer") is not None:
@@ -580,7 +982,10 @@ def make_handler(runs_dir: Path) -> type[BaseHTTPRequestHandler]:
             path = urlparse(self.path).path
 
             if _RUNS_LIST_RE.match(path):
-                self._send_json(200, {"runs": list_runs(resolved_runs)})
+                self._send_json(
+                    200,
+                    {"runs": list_runs(resolved_runs), "runtime": _runtime_provenance()},
+                )
                 return
 
             if _ACCURACY_RE.match(path):

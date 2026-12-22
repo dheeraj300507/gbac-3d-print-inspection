@@ -1,100 +1,120 @@
-import { ChevronRight } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { AlertTriangle } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AllLayersReportPage } from "./components/AllLayersReportPage";
 import { AccuracyChart } from "./components/bklit/AccuracyChart";
-import { GlowingSparkline } from "./components/bklit/GlowingSparkline";
-import { FrameHero } from "./components/FrameHero";
-import { HeroField } from "./components/HeroField";
-import { SplitFlapText } from "./components/kokonutui/SplitFlapText";
-import { NotRecorded } from "./components/kokonutui/surface-card";
-import { TextRewind } from "./components/kokonutui/TextRewind";
-import { UptimeCard } from "./components/kokonutui/UptimeCard";
-import { LayerTimeline } from "./components/LayerTimeline";
-import { AnimatedGroup } from "./components/motion-primitives/AnimatedGroup";
-import { PrinterScene3D } from "./components/PrinterScene3D";
-import { StickyControlBar } from "./components/StickyControlBar";
+import { LayerDetailsPanel } from "./components/LayerDetailsPanel";
+import { LogsPanel } from "./components/LogsPanel";
+import { TelemetryPanel } from "./components/TelemetryPanel";
+import { WorkstationHeader } from "./components/WorkstationHeader";
 import { loadDashboardSnapshot } from "./data/runSource";
-import { useReducedMotion } from "./hooks/useReducedMotion";
-import { cn } from "./lib/utils";
 
-function verdictTextClass(verdict) {
-  if (verdict === "better") return "text-[var(--verdict-better)]";
-  if (verdict === "worse") return "text-[var(--verdict-worse)]";
-  if (verdict === "inconclusive") return "text-[var(--verdict-inconclusive)]";
-  return "text-[var(--text-secondary)]";
+export function resolveRunTransport(run, runtime, activeMode, isSynthetic = false) {
+  if (run?.transport) return run.transport;
+  if (runtime?.transport) return runtime.transport;
+  if (isSynthetic || activeMode === "mock" || activeMode === "software_loop") {
+    return "mock";
+  }
+  return null;
 }
 
-function plainEnglishChangeNote(activeLayer) {
-  const candidate =
-    activeLayer?.plan?.rationale ||
-    activeLayer?.vision?.summary ||
-    "No plain-English change note was recorded on this layer.";
-  // Keep numbers/digits out of the human face note so font duty rosters stay pure.
-  return String(candidate).replace(/\d+(?:\.\d+)?/g, "").replace(/\s{2,}/g, " ").trim();
+export function formatTransportLabel(transport) {
+  if (transport === "mock") {
+    return "MOCK (MockTransport) — not a printer simulator and not a source of printer measurements.";
+  }
+  if (transport === "http") {
+    return "MOONRAKER (HttpTransport)";
+  }
+  if (transport === "serial") {
+    return "SERIAL (SerialPrinterClient)";
+  }
+  if (transport) {
+    return String(transport).toUpperCase();
+  }
+  return "Not recorded";
 }
 
-function ChapterHeading({ number, title, rightMeta }) {
-  return (
-    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-4 border-b border-[var(--hairline)] pb-2">
-      <div className="flex items-baseline gap-3">
-        <span className="font-mono-duty text-[11px] tracking-[0.14em] text-[var(--text-secondary)] uppercase">
-          ... {number} {title}
-        </span>
-      </div>
-      {rightMeta && (
-        <span className="font-mono-duty text-[11px] text-[var(--text-secondary)]">
-          {rightMeta}
-        </span>
-      )}
-    </div>
-  );
-}
-
-function ChapterField({ label, children }) {
-  return (
-    <div>
-      <dt className="font-structure text-[11px] text-[var(--text-secondary)]">
-        {label}
-      </dt>
-      <dd className="font-mono-duty mt-1 text-[13px] text-[var(--text-primary)]">
-        {children}
-      </dd>
-    </div>
-  );
+function readLocationState() {
+  if (typeof window === "undefined") {
+    return { isReport: false, runId: null, layer: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const runId = params.get("run");
+  const layerRaw = params.get("layer");
+  const layer =
+    layerRaw !== null && layerRaw !== "" && Number.isFinite(Number(layerRaw))
+      ? Number(layerRaw)
+      : null;
+  const isReport = window.location.pathname.startsWith("/report");
+  return { isReport, runId, layer };
 }
 
 export default function App() {
-  const reduced = useReducedMotion();
+  const initialLoc = useMemo(() => readLocationState(), []);
+  const [isReportRoute, setIsReportRoute] = useState(initialLoc.isReport);
   const [snapshot, setSnapshot] = useState(null);
-  const [requestedRunId, setRequestedRunId] = useState(null);
+  const [requestedRunId, setRequestedRunId] = useState(initialLoc.runId);
+  const [selectedLayer, setSelectedLayer] = useState(initialLoc.layer);
+  const [followLatest, setFollowLatest] = useState(initialLoc.layer === null);
+  const followLatestRef = useRef(initialLoc.layer === null);
   const [loadError, setLoadError] = useState(null);
+  const [autoPoll] = useState(true);
 
-  const [selectedLayer, setSelectedLayer] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [compareMode, setCompareMode] = useState(false);
-  const [activeStepIndex, setActiveStepIndex] = useState(null);
-  const [machineTick, setMachineTick] = useState(0);
+  useEffect(() => {
+    followLatestRef.current = followLatest;
+  }, [followLatest]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readLocationState();
+      setIsReportRoute(next.isReport);
+      setRequestedRunId(next.runId);
+      setSelectedLayer(next.layer);
+      const shouldFollow = next.layer === null;
+      setFollowLatest(shouldFollow);
+      followLatestRef.current = shouldFollow;
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const applySnapshot = useCallback((next) => {
+    setLoadError(null);
+    setSnapshot(next);
+    const nextLayers = next.run?.layers ?? [];
+    if (nextLayers.length === 0) {
+      setSelectedLayer(null);
+      return;
+    }
+    const latestLayer = nextLayers[nextLayers.length - 1].layer;
+    setSelectedLayer((prev) => {
+      if (followLatestRef.current) {
+        return latestLayer;
+      }
+      if (prev !== null && nextLayers.some((l) => l.layer === prev)) {
+        return prev;
+      }
+      return latestLayer;
+    });
+  }, []);
+
+  const fetchSnapshot = useCallback(
+    async (runIdToLoad) => {
+      try {
+        const next = await loadDashboardSnapshot(runIdToLoad, { includeAccuracy: true });
+        applySnapshot(next);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applySnapshot]
+  );
 
   useEffect(() => {
     let active = true;
-    setLoadError(null);
-    loadDashboardSnapshot(requestedRunId)
+    loadDashboardSnapshot(requestedRunId, { includeAccuracy: true })
       .then((next) => {
         if (!active) return;
-        setSnapshot(next);
-        const layers = next.run?.layers ?? [];
-        if (layers.length > 0) {
-          setSelectedLayer((prev) => {
-            if (prev !== null && layers.some((l) => l.layer === prev)) {
-              return prev;
-            }
-            const defectLayer = layers.find(
-              (l) => l.vision?.defect_class && l.vision.defect_class !== "clean"
-            );
-            return (defectLayer ?? layers[layers.length - 1]).layer;
-          });
-        } else {
-          setSelectedLayer(null);
-        }
+        applySnapshot(next);
       })
       .catch((err) => {
         if (!active) return;
@@ -103,688 +123,303 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [requestedRunId]);
+  }, [requestedRunId, applySnapshot]);
+
+  useEffect(() => {
+    if (!autoPoll) return undefined;
+    const timer = setInterval(() => {
+      fetchSnapshot(requestedRunId);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [autoPoll, fetchSnapshot, requestedRunId]);
+
+  const run = snapshot?.run ?? null;
+  const runtime = run?.runtime ?? snapshot?.runtime ?? null;
+  const runsList = snapshot?.runs ?? [];
+  const layers = useMemo(() => run?.layers ?? [], [run]);
+
+  const activeLayer = useMemo(() => {
+    if (layers.length === 0) return null;
+    return (
+      layers.find((entry) => entry.layer === selectedLayer) ??
+      layers[layers.length - 1]
+    );
+  }, [layers, selectedLayer]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !run?.run_id) return;
+    const params = new URLSearchParams(window.location.search);
+    params.set("run", run.run_id);
+    if (
+      !isReportRoute &&
+      !followLatest &&
+      activeLayer?.layer !== undefined &&
+      activeLayer?.layer !== null
+    ) {
+      params.set("layer", String(activeLayer.layer));
+    } else {
+      params.delete("layer");
+    }
+    const targetPath = isReportRoute ? "/report/" : "/";
+    const nextUrl = `${targetPath}?${params.toString()}`;
+    if (window.location.pathname + window.location.search !== nextUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  }, [isReportRoute, followLatest, run?.run_id, activeLayer?.layer]);
 
   const handleSelectRun = useCallback((nextRunId) => {
-    setIsPlaying(false);
-    setCompareMode(false);
-    setActiveStepIndex(null);
+    followLatestRef.current = true;
+    setFollowLatest(true);
     setSelectedLayer(null);
     setRequestedRunId(nextRunId);
   }, []);
 
-  const run = snapshot?.run ?? null;
-  const layers = useMemo(() => run?.layers ?? [], [run]);
-  const maxLayer = useMemo(
-    () => (layers.length > 0 ? Math.max(...layers.map((l) => l.layer)) : 30),
+  const handleSelectLayer = useCallback(
+    (nextLayer) => {
+      const latestLayer =
+        layers.length > 0 ? layers[layers.length - 1].layer : null;
+      const atLatest = latestLayer !== null && nextLayer === latestLayer;
+      followLatestRef.current = atLatest;
+      setFollowLatest(atLatest);
+      setSelectedLayer(nextLayer);
+    },
     [layers]
   );
 
-  // Locate verified defect -> fix frame pair only when both PNG frames exist on disk.
-  const verifiedPair = useMemo(() => {
-    const withVerify = layers.find(
-      (l) =>
-        l.verifier?.before_layer !== undefined &&
-        l.verifier?.after_layer !== undefined &&
-        l.verifier?.verdict === "better"
-    );
-    if (!withVerify) return null;
-    const beforeObj = layers.find((l) => l.layer === withVerify.verifier.before_layer);
-    const afterObj = layers.find((l) => l.layer === withVerify.verifier.after_layer);
-    if (beforeObj?.frame?.available && afterObj?.frame?.available) {
-      return { before: beforeObj, after: afterObj };
+  const handleFollowLatest = useCallback(() => {
+    followLatestRef.current = true;
+    setFollowLatest(true);
+    if (layers.length > 0) {
+      setSelectedLayer(layers[layers.length - 1].layer);
     }
-    return null;
   }, [layers]);
 
-  useEffect(() => {
-    setMachineTick(0);
-    if (reduced || selectedLayer === null) return undefined;
-    const timer = setInterval(() => {
-      setMachineTick((t) => (t + 1) % 600);
-    }, 250);
-    return () => clearInterval(timer);
-  }, [selectedLayer, reduced]);
+  const reportHref = run?.run_id
+    ? `/report/?run=${encodeURIComponent(run.run_id)}`
+    : "/report/";
 
-  useEffect(() => {
-    if (!isPlaying || reduced || layers.length === 0) return undefined;
-    const timer = setInterval(() => {
-      setSelectedLayer((prev) => {
-        const idx = layers.findIndex((entry) => entry.layer === prev);
-        const nextIdx = (idx + 1) % layers.length;
-        return layers[nextIdx].layer;
-      });
-    }, 1200);
-    return () => clearInterval(timer);
-  }, [isPlaying, reduced, layers]);
+  const handleOpenReportPage = useCallback(() => {
+    if (typeof window !== "undefined") {
+      window.history.pushState(null, "", reportHref);
+      window.scrollTo({ top: 0 });
+    }
+    setIsReportRoute(true);
+  }, [reportHref]);
 
-  useEffect(() => {
-    if (!isPlaying) return undefined;
-    const onPointerDown = (event) => {
-      if (
-        event.target instanceof Element &&
-        event.target.closest("[data-play-control='true']")
-      ) {
-        return;
+  const handleBackToWorkstation = useCallback(
+    (layerOverride = null) => {
+      if (layerOverride !== null) {
+        const latestLayer =
+          layers.length > 0 ? layers[layers.length - 1].layer : null;
+        const atLatest = latestLayer !== null && layerOverride === latestLayer;
+        followLatestRef.current = atLatest;
+        setFollowLatest(atLatest);
+        setSelectedLayer(layerOverride);
+      } else {
+        followLatestRef.current = true;
+        setFollowLatest(true);
       }
-      setIsPlaying(false);
-    };
-    const onKeyDown = () => setIsPlaying(false);
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [isPlaying]);
+      if (typeof window !== "undefined" && run?.run_id) {
+        const params = new URLSearchParams();
+        params.set("run", run.run_id);
+        const targetLayer = layerOverride ?? activeLayer?.layer;
+        if (targetLayer !== undefined && targetLayer !== null) {
+          params.set("layer", String(targetLayer));
+        }
+        window.history.pushState(null, "", `/?${params.toString()}`);
+        window.scrollTo({ top: 0 });
+      }
+      setIsReportRoute(false);
+    },
+    [run?.run_id, activeLayer?.layer, layers]
+  );
 
-  const handleTogglePlay = useCallback(() => {
-    if (reduced) return;
-    setIsPlaying((v) => !v);
-  }, [reduced]);
+  const activeMode = run?.mode ?? runtime?.mode ?? null;
+  const effectiveTransport = resolveRunTransport(
+    run,
+    runtime,
+    activeMode,
+    Boolean(snapshot?.isSynthetic)
+  );
+  const safetyFlags = run?.summary?.safety_flags ?? [];
+  const hasSafetyAlert =
+    run?.final_outcome === "safety_flag" ||
+    run?.final_outcome === "human_flagged" ||
+    safetyFlags.length > 0 ||
+    Boolean(activeLayer?.human_flag);
 
-  const handleToggleWipe = useCallback(() => {
-    if (!verifiedPair) return;
-    setCompareMode((v) => !v);
-  }, [verifiedPair]);
-
-  const handleNextWalkthrough = useCallback(() => {
-    setActiveStepIndex((prev) => (prev === null ? 0 : (prev + 1) % 4));
-  }, []);
-
-  const activeLayer = useMemo(() => {
-    if (layers.length === 0) return null;
-    return layers.find((entry) => entry.layer === selectedLayer) ?? layers[0];
-  }, [layers, selectedLayer]);
-
-  const printer = activeLayer?.printer_state ?? null;
-  const verifier = activeLayer?.verifier ?? null;
-  const vision = activeLayer?.vision ?? null;
-  const plan = activeLayer?.plan ?? null;
-  const execution = activeLayer?.execution ?? null;
-
-  const phase = machineTick * 0.25 + (activeLayer?.layer ?? 0) * 0.65;
-  const hotendLive =
-    printer?.hotend_temperature !== null &&
-    printer?.hotend_temperature !== undefined
-      ? printer.hotend_temperature + (reduced ? 0 : 0.08 * Math.sin(phase))
-      : null;
-
-  const bedLive =
-    printer?.bed_temperature !== null && printer?.bed_temperature !== undefined
-      ? printer.bed_temperature + (reduced ? 0 : 0.06 * Math.cos(phase * 0.8))
-      : null;
-
-  const printTimeLive =
-    printer?.print_time !== null && printer?.print_time !== undefined
-      ? printer.print_time + (reduced ? 0 : machineTick * 0.25)
-      : null;
-
-  const flowLivePct =
-    printer?.extrude_factor !== null && printer?.extrude_factor !== undefined
-      ? printer.extrude_factor * 100
-      : null;
-  const speedLivePct =
-    printer?.speed_factor !== null && printer?.speed_factor !== undefined
-      ? printer.speed_factor * 100
-      : null;
-
-  const formattedScore =
-    verifier?.score !== null && verifier?.score !== undefined
-      ? `${verifier.score > 0 ? "+" : ""}${verifier.score.toFixed(4)}`
-      : null;
-
-  const runsList = snapshot?.runs ?? [];
+  const isHttpError =
+    typeof loadError === "string" && /returned HTTP \d+/.test(loadError);
 
   return (
-    <div className="min-h-screen bg-[var(--bg-base)] text-[var(--text-primary)]">
-      {/* Top Workstation Header */}
-      <header className="border-b border-[var(--hairline)] bg-[var(--bg-base)]">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-3 xl:px-6">
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="font-structure text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-              GBAC Closed-Loop Workstation
-            </h1>
-            <span className="font-mono-duty border border-[var(--hairline-strong)] bg-[var(--bg-raised)] px-2 py-0.5 text-[10px] tracking-[0.06em] text-[var(--text-secondary)] uppercase">
-              {snapshot?.isSynthetic
-                ? "Synthetic Data Preview · Not A Recorded Print"
-                : run
-                  ? `Frames: ${run.frames_recorded ? "Recorded" : "Not recorded"} · ${run.mode ?? "Not recorded"}`
-                  : "No run loaded"}
-            </span>
-          </div>
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <a
+        href="#main-workstation"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-sky-500 focus:px-3 focus:py-1.5 focus:text-sm focus:font-semibold focus:text-slate-950"
+      >
+        Skip to main content
+      </a>
 
-          <div className="flex flex-wrap items-center gap-4 text-[12px]">
-            {runsList.length > 0 && (
-              <select
-                aria-label="Select recorded run"
-                value={run?.run_id ?? ""}
-                onChange={(e) => handleSelectRun(e.target.value)}
-                className="font-mono-duty cursor-pointer border border-[var(--hairline-strong)] bg-[var(--bg-raised)] px-2.5 py-1 text-[11px] text-[var(--accent)] hover:border-[var(--accent)]"
-              >
-                {runsList.map((entry) => (
-                  <option key={entry.run_id} value={entry.run_id}>
-                    {entry.run_id} ({entry.frames_recorded ? "frames" : "no frames"})
-                  </option>
-                ))}
-              </select>
-            )}
+      <WorkstationHeader
+        run={run}
+        runtime={runtime}
+        runsList={runsList}
+        activeLayer={activeLayer}
+        layers={layers}
+        onSelectRun={handleSelectRun}
+        onSelectLayer={handleSelectLayer}
+        followLatest={followLatest}
+        onFollowLatest={handleFollowLatest}
+        showLayerProgress={!isReportRoute}
+      />
 
-            <span className="font-structure text-[11px] text-[var(--text-secondary)]">
-              Outcome:{" "}
-              <span className="font-mono-duty text-[var(--text-primary)]">
-                {run?.final_outcome ?? "Not recorded"}
-              </span>
-            </span>
-          </div>
-        </div>
-      </header>
-
-      {/* Pinned Sticky Control Bar (#5) */}
-      {activeLayer && (
-        <StickyControlBar
-          layers={layers}
-          totalLayers={maxLayer}
-          selectedLayer={activeLayer.layer}
-          onSelectLayer={setSelectedLayer}
-          isPlaying={isPlaying}
-          onTogglePlay={handleTogglePlay}
-          canWipe={Boolean(verifiedPair)}
-          compareMode={compareMode}
-          onToggleWipe={handleToggleWipe}
-        />
-      )}
-
-      <main className="mx-auto max-w-[1440px] space-y-6 px-4 py-4 xl:px-6 xl:py-6">
+      <main
+        id="main-workstation"
+        className="mx-auto max-w-[1600px] space-y-4 p-4 xl:p-6"
+      >
         {loadError && (
-          <div className="font-mono-duty border border-[var(--verdict-worse)] bg-[var(--verdict-worse-dim)] px-4 py-2 text-[12px] text-[var(--verdict-worse)]">
-            API error: {loadError}
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2.5 rounded-lg border border-rose-500/40 bg-rose-500/12 px-4 py-2.5 text-[13px] text-rose-200"
+          >
+            <AlertTriangle
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0 text-rose-400"
+            />
+            <span>
+              {isHttpError ? (
+                <>
+                  GBAC API returned an error (<span translate="no">{loadError}</span>). Check{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    runs/
+                  </code>{" "}
+                  audit logs or API output.
+                </>
+              ) : (
+                <>
+                  Unable to reach local GBAC API (<span translate="no">{loadError}</span>). Verify{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    python -m gbac.api
+                  </code>{" "}
+                  is running on port 8765.
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
+        {run?.audit_truncated && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-4 py-2 text-[12.5px] text-amber-200"
+          >
+            <AlertTriangle
+              aria-hidden="true"
+              className="h-4 w-4 shrink-0 text-amber-400"
+            />
+            <span>
+              Skipped {run.corrupt_lines} truncated/corrupt line(s) in{" "}
+              <code translate="no" className="font-mono-tabular">
+                audit.jsonl
+              </code>{" "}
+              while loading this run.
+            </span>
+          </div>
+        )}
+
+        {hasSafetyAlert && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/45 bg-rose-500/15 px-4 py-2.5 text-[13px] text-rose-200"
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle
+                aria-hidden="true"
+                className="h-4 w-4 shrink-0 text-rose-400"
+              />
+              <span>
+                <strong>Safety / Human Flag Active:</strong>{" "}
+                {activeLayer?.human_flag?.reason ??
+                  (safetyFlags.length > 0
+                    ? safetyFlags.join(", ")
+                    : "Print halted pending operator review.")}
+              </span>
+            </div>
+            <span className="font-mono-tabular text-[11.5px] text-rose-300">
+              Transport: {formatTransportLabel(effectiveTransport)}
+            </span>
           </div>
         )}
 
         {!snapshot && !loadError ? (
-          <div className="font-mono-duty py-20 text-center text-[12px] text-[var(--text-secondary)]">
-            Loading run telemetry...
+          <div
+            aria-live="polite"
+            className="font-mono-tabular rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] py-24 text-center text-[13px] text-[var(--text-secondary)]"
+          >
+            Loading GBAC workstation telemetry…
           </div>
         ) : !run || !activeLayer ? (
-          <div className="border border-[var(--hairline)] bg-[var(--bg-raised)] p-8 text-center">
-            <NotRecorded label="No recorded runs with inspected layers found" />
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-panel)] px-6 py-20 text-center">
+            <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+              {run
+                ? `Run ${run.run_id} has no inspected layers yet`
+                : "No recorded runs with inspected layers found"}
+            </h2>
+            <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+              {run ? (
+                "Waiting for the first layer inspection checkpoint to be written."
+              ) : (
+                <>
+                  Start a GBAC inspection run under{" "}
+                  <code translate="no" className="font-mono-tabular">
+                    runs/
+                  </code>{" "}
+                  to inspect layer telemetry and model verdicts.
+                </>
+              )}
+            </p>
           </div>
+        ) : isReportRoute ? (
+          <AllLayersReportPage
+            run={run}
+            layers={layers}
+            accuracy={snapshot?.accuracy ?? null}
+            transport={effectiveTransport}
+            onBackToWorkstation={() => handleBackToWorkstation(null)}
+            onNavigateToLayer={(layerNum) => handleBackToWorkstation(layerNum)}
+          />
         ) : (
-          <>
-            {/* HERO BAND with deterministic G-code toolpath HeroField behind Hero only (#6) */}
-            <section
-              aria-label="Co-hero frame and printer view"
-              className="relative overflow-hidden border border-[var(--hairline)] bg-[var(--bg-base)] p-3 xl:p-4"
-            >
-              <HeroField
-                frameUrl={activeLayer.frame?.url}
-                frameAvailable={Boolean(activeLayer.frame?.available)}
-              />
-
-              <div className="relative z-10 space-y-3">
-                <div className="grid min-h-[480px] grid-cols-12 gap-3 xl:gap-4">
-                  <div className="col-span-12 h-full min-h-[480px] lg:col-span-6">
-                    <FrameHero
-                      layerData={activeLayer}
-                      verifiedPair={verifiedPair}
-                      compareMode={compareMode}
-                      highlighted={activeStepIndex === 0}
-                      softwareLoop={Boolean(run.software_loop)}
-                      plannerSource={run.planner_source ?? null}
-                      plannerModel={run.planner_model ?? null}
-                    />
-                  </div>
-
-                  <div className="col-span-12 h-full min-h-[480px] lg:col-span-6">
-                    <PrinterScene3D
-                      layerData={activeLayer}
-                      layers={layers}
-                      onSelectLayer={setSelectedLayer}
-                      maxLayer={maxLayer}
-                      highlighted={activeStepIndex === 3}
-                    />
-                  </div>
-                </div>
-
-                <LayerTimeline
+          <div className="space-y-4 xl:space-y-5">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 xl:gap-5">
+              <div className="min-w-0 lg:col-span-7">
+                <LayerDetailsPanel
+                  run={run}
                   layers={layers}
-                  selectedLayer={activeLayer.layer}
-                  onSelectLayer={setSelectedLayer}
+                  activeLayer={activeLayer}
+                  onSelectLayer={handleSelectLayer}
+                  reportHref={reportHref}
+                  onOpenReportPage={handleOpenReportPage}
                 />
               </div>
-            </section>
 
-            {/* Sole Shantell Sans Human-Face Element on Screen (#3) */}
-            <section
-              aria-label="Plain-English change note"
-              className="flex flex-wrap items-center justify-between gap-4 border-y border-[var(--hairline)] bg-[var(--bg-raised)] px-5 py-3"
-            >
-              <p className="font-human text-[15px] leading-[22px] text-[var(--text-primary)]">
-                {plainEnglishChangeNote(activeLayer)}
-              </p>
-
-              <button
-                type="button"
-                onClick={handleNextWalkthrough}
-                className="font-structure inline-flex shrink-0 cursor-pointer items-center gap-1.5 border border-[var(--accent)] bg-[var(--bg-base)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--accent-dim)]"
-              >
-                <span>
-                  {activeStepIndex === null
-                    ? "Walk Decision Loop"
-                    : "Next Chapter"}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </section>
-
-            {/* 4 Numbered Decision Loop Chapters Top-to-Bottom (#4) */}
-            <AnimatedGroup className="space-y-4">
-              {/* 01 VISION SAW */}
-              <article
-                key="ch-01"
-                className={cn(
-                  "border bg-[var(--bg-raised)] px-5 py-4 transition-colors",
-                  activeStepIndex === 0
-                    ? "border-[var(--accent)]"
-                    : "border-[var(--hairline)]"
-                )}
-              >
-                <ChapterHeading
-                  number="01"
-                  title="VISION SAW"
-                  rightMeta={`L${String(activeLayer.layer).padStart(2, "0")}`}
+              <div className="flex min-w-0 flex-col gap-4 lg:col-span-5 xl:gap-5">
+                <TelemetryPanel
+                  activeLayer={activeLayer}
+                  transport={effectiveTransport}
                 />
-                <dl className="grid grid-cols-2 gap-4 md:grid-cols-6">
-                  <ChapterField label="Primary class & source">
-                    <span className="flex flex-wrap items-center gap-2 font-semibold">
-                      <TextRewind text={vision?.defect_class ?? null} />
-                      <span className="border border-[var(--hairline-strong)] bg-[var(--bg-base)] px-1.5 py-0.5 text-[12px] font-semibold text-[var(--text-primary)] uppercase">
-                        VISION: {vision?.source ? vision.source.toUpperCase() : "NOT_RECORDED"}
-                        {vision?.model ? ` (${vision.model})` : ""}
-                      </span>
-                      {(run.planner_source || plan?.source || plan?.model) && (() => {
-                        const effPSrc =
-                          plan?.source ??
-                          run.planner_source ??
-                          (plan?.model === "canned" ? "scripted" : null);
-                        const effPMod = plan?.model ?? run.planner_model;
-                        const isRemote = effPSrc === "remote";
-                        return (
-                          <span
-                            className={cn(
-                              "border bg-[var(--bg-base)] px-1.5 py-0.5 text-[11px] font-semibold uppercase",
-                              isRemote
-                                ? "border-[var(--verdict-better)] text-[var(--verdict-better)]"
-                                : "border-[var(--hairline-strong)] text-[var(--text-secondary)]"
-                            )}
-                          >
-                            PLANNER: {effPSrc ? effPSrc.toUpperCase() : "NOT_RECORDED"}
-                            {effPMod ? ` (${effPMod})` : ""}
-                          </span>
-                        );
-                      })()}
-                      {run.software_loop && (
-                        <span className="border border-[var(--hairline-strong)] bg-[var(--bg-base)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] uppercase">
-                          SOFTWARE LOOP - NO PRINTER
-                        </span>
-                      )}
-                      {vision?.job_context === false ? (
-                        <span className="border border-[var(--hairline-strong)] bg-[var(--bg-base)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] uppercase">
-                          PIXELS ONLY · NO JOB CONTEXT
-                        </span>
-                      ) : vision?.job_context === true ? (
-                        <span className="border border-[var(--hairline-strong)] bg-[var(--bg-base)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--text-secondary)] uppercase">
-                          JOB CONTEXT ATTACHED
-                        </span>
-                      ) : null}
-                    </span>
-                  </ChapterField>
-                  <ChapterField label="Status / Model">
-                    <span className="uppercase">
-                      {vision?.status ?? "Not recorded"}
-                    </span>{" "}
-                    <span className="text-[var(--text-secondary)]">
-                      ({vision?.model ?? "Not recorded"}
-                      {vision?.prompt_hash ? ` · ${vision.prompt_hash}` : ""})
-                    </span>
-                  </ChapterField>
-                  <ChapterField label="Region">
-                    {vision?.region ?? <NotRecorded />}
-                  </ChapterField>
-                  <ChapterField label="Severity / Conf (Call)">
-                    <span>
-                      {vision?.severity ?? "Not recorded"} /{" "}
-                      {vision?.confidence ?? "Not recorded"}
-                    </span>
-                    {vision?.severity && (vision?.call_id || vision?.called_at) && (
-                      <span className="block text-[10px] text-[var(--text-secondary)]">
-                        {vision.call_id ? `call ${vision.call_id}` : `at ${vision.called_at}`}
-                      </span>
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Latency">
-                    {vision?.latency_ms !== null && vision?.latency_ms !== undefined ? (
-                      `${vision.latency_ms} ms`
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Frame file">
-                    {activeLayer.frame?.available ? (
-                      `${activeLayer.layer}.png`
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                </dl>
-
-                {activeLayer.guard && (
-                  <div className="mt-4 border-t border-[var(--hairline)] pt-3">
-                    <div className="font-mono-duty mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <span className="tracking-[0.06em] text-[var(--text-secondary)] uppercase">
-                        Pre-Execution Measurement Guard
-                      </span>
-                      <span
-                        className={cn(
-                          "font-semibold uppercase",
-                          activeLayer.guard.allowed
-                            ? "text-[var(--verdict-better)]"
-                            : "text-[var(--verdict-worse)]"
-                        )}
-                      >
-                        {activeLayer.guard.allowed
-                          ? `ALLOWED → ${activeLayer.guard.route ?? "plan"}`
-                          : `REFUSED (${activeLayer.guard.failed_check ?? "blocked"}) → ${activeLayer.guard.route ?? "escalate"}`}
-                      </span>
-                    </div>
-                    <dl className="grid grid-cols-2 gap-4 md:grid-cols-5">
-                      <ChapterField label="Vision claim vs measurement">
-                        <span>
-                          {activeLayer.guard.defect_class ?? "Not recorded"}
-                        </span>{" "}
-                        <span className="text-[var(--text-secondary)]">
-                          vs{" "}
-                          {activeLayer.guard.roughness !== null &&
-                          activeLayer.guard.roughness !== undefined
-                            ? `R=${activeLayer.guard.roughness.toFixed(6)}`
-                            : "Not recorded"}
-                        </span>
-                      </ChapterField>
-                      <ChapterField label="Threshold (config)">
-                        {activeLayer.guard.threshold_used !== null &&
-                        activeLayer.guard.threshold_used !== undefined ? (
-                          activeLayer.guard.threshold_used.toFixed(6)
-                        ) : (
-                          <NotRecorded label="Unset" />
-                        )}
-                      </ChapterField>
-                      <ChapterField label="Dark gap fraction">
-                        {activeLayer.guard.dark_gap_fraction !== null &&
-                        activeLayer.guard.dark_gap_fraction !== undefined ? (
-                          `${(activeLayer.guard.dark_gap_fraction * 100).toFixed(2)}%`
-                        ) : (
-                          <NotRecorded />
-                        )}
-                      </ChapterField>
-                      <ChapterField label="Ref delta">
-                        {activeLayer.guard.delta_roughness !== null &&
-                        activeLayer.guard.delta_roughness !== undefined ? (
-                          `ΔR ${activeLayer.guard.delta_roughness >= 0 ? "+" : ""}${activeLayer.guard.delta_roughness.toFixed(6)}${
-                            activeLayer.guard.reference_layer !== null &&
-                            activeLayer.guard.reference_layer !== undefined
-                              ? ` (vs L${String(activeLayer.guard.reference_layer).padStart(2, "0")})`
-                              : ""
-                          }`
-                        ) : (
-                          <NotRecorded />
-                        )}
-                      </ChapterField>
-                      <ChapterField label="Guard reason">
-                        <span className="text-[11px] text-[var(--text-secondary)]">
-                          {activeLayer.guard.reason ?? <NotRecorded />}
-                        </span>
-                      </ChapterField>
-                    </dl>
-                  </div>
-                )}
-              </article>
-
-              {/* 02 PLANNER PROPOSED */}
-              <article
-                key="ch-02"
-                className={cn(
-                  "border bg-[var(--bg-raised)] px-5 py-4 transition-colors",
-                  activeStepIndex === 1
-                    ? "border-[var(--accent)]"
-                    : "border-[var(--hairline)]"
-                )}
-              >
-                <ChapterHeading
-                  number="02"
-                  title="PLANNER PROPOSED"
-                  rightMeta={plan?.plan_id ?? "Not recorded"}
+                <LogsPanel
+                  logs={run.logs}
+                  activeLayerNum={activeLayer.layer}
+                  followLatest={followLatest}
                 />
-                <dl className="grid grid-cols-2 gap-4 md:grid-cols-5">
-                  <ChapterField label="Decision">
-                    <TextRewind text={plan?.decision ?? null} />
-                  </ChapterField>
-                  <ChapterField label="Proposed G-code">
-                    {plan?.commands?.length ? (
-                      plan.commands.join(", ")
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Fix layer">
-                    {plan?.fix_layer !== null && plan?.fix_layer !== undefined ? (
-                      `L${String(plan.fix_layer).padStart(2, "0")}`
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Source / Model">
-                    {plan?.model ? (
-                      <span>
-                        <span
-                          className={cn(
-                            "font-semibold uppercase",
-                            (plan.source ?? run.planner_source) === "remote"
-                              ? "text-[var(--verdict-better)]"
-                              : "text-[var(--text-secondary)]"
-                          )}
-                        >
-                          {(plan.source ?? run.planner_source ?? "scripted").toUpperCase()}
-                        </span>{" "}
-                        <span className="text-[var(--text-secondary)]">
-                          ({plan.model}
-                          {plan.prompt_hash ? ` · ${plan.prompt_hash}` : ""})
-                        </span>
-                      </span>
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Gate route">
-                    {activeLayer.gate?.route ?? <NotRecorded />}
-                  </ChapterField>
-                </dl>
-              </article>
-
-              {/* 03 VALIDATOR DECIDED */}
-              <article
-                key="ch-03"
-                className={cn(
-                  "border bg-[var(--bg-raised)] px-5 py-4 transition-colors",
-                  activeStepIndex === 2
-                    ? "border-[var(--accent)]"
-                    : "border-[var(--hairline)]"
-                )}
-              >
-                <ChapterHeading
-                  number="03"
-                  title="VALIDATOR DECIDED"
-                  rightMeta={plan?.plan_id ?? "Not recorded"}
-                />
-                <dl className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                  <ChapterField label="Allowance">
-                    {plan?.allowed === true ? (
-                      <span className="text-[var(--verdict-better)]">allowed</span>
-                    ) : plan?.allowed === false ? (
-                      <span className="text-[var(--verdict-worse)]">refused</span>
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Failed rule">
-                    {plan?.failed_rule ?? <NotRecorded />}
-                  </ChapterField>
-                  <ChapterField label="Reason">
-                    {plan?.failed_reason ?? <NotRecorded />}
-                  </ChapterField>
-                </dl>
-              </article>
-
-              {/* 04 COMMAND SENT */}
-              <article
-                key="ch-04"
-                className={cn(
-                  "border bg-[var(--bg-raised)] px-5 py-4 transition-colors",
-                  activeStepIndex === 3
-                    ? "border-[var(--accent)]"
-                    : "border-[var(--hairline)]"
-                )}
-              >
-                <ChapterHeading
-                  number="04"
-                  title="COMMAND SENT"
-                  rightMeta={
-                    execution?.withheld
-                      ? "Withheld"
-                      : activeLayer.command_sent?.length
-                        ? "Dispatched"
-                        : "Not recorded"
-                  }
-                />
-                <dl className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                  <ChapterField label="Command transmitted">
-                    {Array.isArray(activeLayer.command_sent) &&
-                    activeLayer.command_sent.length > 0 ? (
-                      activeLayer.command_sent.join(", ")
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Withheld commands">
-                    {execution?.withheld_commands?.length ? (
-                      execution.withheld_commands.join(", ")
-                    ) : (
-                      <NotRecorded />
-                    )}
-                  </ChapterField>
-                  <ChapterField label="Captured at">
-                    {activeLayer.captured_at ?? <NotRecorded />}
-                  </ChapterField>
-                </dl>
-              </article>
-
-              {/* Supporting Measurement Chapters (flat, sharp, warm tokens) */}
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-                <article
-                  key="ch-05"
-                  className="border border-[var(--hairline)] bg-[var(--bg-raised)] px-5 py-4"
-                >
-                  <ChapterHeading
-                    number="05"
-                    title="VERIFIER SCORE"
-                    rightMeta={
-                      verifier
-                        ? `L${verifier.before_layer}→L${verifier.after_layer}`
-                        : "Not recorded"
-                    }
-                  />
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                      {verifier?.verdict ? (
-                        <span
-                          className={cn(
-                            "font-mono-duty text-[12px] font-semibold uppercase",
-                            verdictTextClass(verifier.verdict)
-                          )}
-                        >
-                          <TextRewind text={verifier.verdict} />
-                        </span>
-                      ) : (
-                        <NotRecorded />
-                      )}
-
-                      <div>
-                        {formattedScore !== null ? (
-                          <SplitFlapText
-                            text={formattedScore}
-                            className="text-[14px] text-[var(--text-primary)]"
-                          />
-                        ) : (
-                          <NotRecorded />
-                        )}
-                      </div>
-                    </div>
-
-                    <GlowingSparkline
-                      layers={layers}
-                      selectedLayer={activeLayer.layer}
-                      onSelectLayer={setSelectedLayer}
-                    />
-
-                    <div className="font-mono-duty flex justify-between border-t border-[var(--hairline)] pt-2 text-[11px] text-[var(--text-secondary)]">
-                      <span>
-                        Tol:{" "}
-                        {verifier?.tolerance_used !== null &&
-                        verifier?.tolerance_used !== undefined
-                          ? String(verifier.tolerance_used)
-                          : "Not recorded"}
-                      </span>
-                      <span>Zone: {verifier?.region ?? "Not recorded"}</span>
-                    </div>
-                  </div>
-                </article>
-
-                <article
-                  key="ch-06"
-                  className="border border-[var(--hairline)] bg-[var(--bg-raised)] px-5 py-4"
-                >
-                  <ChapterHeading
-                    number="06"
-                    title="PRINTER STATE"
-                    rightMeta={printer?.state ?? "Not recorded"}
-                  />
-                  <UptimeCard
-                    layers={layers}
-                    selectedLayer={activeLayer.layer}
-                    printerState={printer}
-                    hotendLive={hotendLive}
-                    bedLive={bedLive}
-                    printTimeLive={printTimeLive}
-                    flowLivePct={flowLivePct}
-                    speedLivePct={speedLivePct}
-                    onSelectLayer={setSelectedLayer}
-                  />
-                </article>
-
-                <article
-                  key="ch-07"
-                  className="border border-[var(--hairline)] bg-[var(--bg-raised)] px-5 py-4"
-                >
-                  <ChapterHeading
-                    number="07"
-                    title="ACCURACY MANIFEST"
-                    rightMeta="Ground Truth"
-                  />
-                  <AccuracyChart accuracy={snapshot.accuracy} />
-                </article>
               </div>
-            </AnimatedGroup>
-          </>
+            </div>
+
+            <AccuracyChart accuracy={snapshot?.accuracy ?? null} />
+          </div>
         )}
       </main>
     </div>

@@ -34,6 +34,19 @@ QUERY_PATH = "/printer/objects/query?" + "&".join(STATE_OBJECTS)
 class MoonrakerError(RuntimeError):
     """Moonraker refused the call, or could not be reached."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        kind: str | None = None,
+        execution_result: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.kind = kind
+        self.execution_result = execution_result
+
 
 class Transport(Protocol):
     """What the client needs from a transport.
@@ -62,25 +75,36 @@ class HttpTransport:
 
     def _unwrap(self, response: requests.Response) -> dict[str, Any]:
         if response.status_code >= 400:
+            kind = "auth_error" if response.status_code in (401, 403) else "http_error"
             raise MoonrakerError(
                 f"{response.request.method} {response.request.path_url} "
-                f"returned {response.status_code}: {response.text[:300]}"
+                f"returned {response.status_code}: {response.text[:300]}",
+                status_code=response.status_code,
+                kind=kind,
             )
         try:
             body = response.json()
         except ValueError as exc:
-            raise MoonrakerError(f"non-JSON reply from {response.url}: {exc}") from exc
+            raise MoonrakerError(
+                f"non-JSON reply from {response.url}: {exc}",
+                status_code=response.status_code,
+                kind="http_error",
+            ) from exc
         if isinstance(body, dict) and body.get("error"):
             error = body["error"]
             message = error.get("message") if isinstance(error, dict) else error
-            raise MoonrakerError(f"{response.url}: {message}")
+            raise MoonrakerError(
+                f"{response.url}: {message}",
+                status_code=response.status_code,
+                kind="http_error",
+            )
         return body.get("result", body) if isinstance(body, dict) else {}
 
     def get(self, path: str) -> dict[str, Any]:
         try:
             response = self.session.get(f"{self.base_url}{path}", timeout=self.timeout_s)
         except requests.RequestException as exc:
-            raise MoonrakerError(f"GET {path} failed: {exc}") from exc
+            raise MoonrakerError(f"GET {path} failed: {exc}", kind="unreachable") from exc
         return self._unwrap(response)
 
     def post(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -89,7 +113,7 @@ class HttpTransport:
                 f"{self.base_url}{path}", json=body, timeout=self.timeout_s
             )
         except requests.RequestException as exc:
-            raise MoonrakerError(f"POST {path} failed: {exc}") from exc
+            raise MoonrakerError(f"POST {path} failed: {exc}", kind="unreachable") from exc
         return self._unwrap(response)
 
 
@@ -100,15 +124,15 @@ class PrinterState:
     state: str
     current_layer: int | None
     total_layer: int | None
-    print_duration: float
-    filament_used: float
+    print_duration: float | None
+    filament_used: float | None
     is_paused: bool
     position: tuple[float, float, float]
     print_time: float | None
-    homed_axes: str
+    homed_axes: str | None
     extrude_factor: float
     speed_factor: float
-    z_offset_mm: float
+    z_offset_mm: float | None
     hotend_temperature: float
     hotend_target: float
     bed_temperature: float
@@ -116,7 +140,7 @@ class PrinterState:
     fan_speed: float | None
     idle_state: str | None
     idle_timeout: float | None
-    sd_active: bool
+    sd_active: bool | None
     sd_progress: float | None
 
     @classmethod
@@ -199,7 +223,10 @@ class MoonrakerClient:
         info = self.info()
         state = str(info.get("state", "unknown"))
         if state != "ready":
-            raise MoonrakerError(f"klippy is {state!r}, not ready; refusing to start")
+            raise MoonrakerError(
+                f"klippy is {state!r}, not ready; refusing to start",
+                kind="http_error",
+            )
         return info
 
     # 2
@@ -211,7 +238,10 @@ class MoonrakerClient:
         listed = set(self.objects_list().get("objects", []))
         missing = [name for name in required if name not in listed]
         if missing:
-            raise MoonrakerError(f"printer objects missing: {missing}")
+            raise MoonrakerError(
+                f"printer objects missing: {missing}",
+                kind="http_error",
+            )
 
     # 3
     def query_status(self) -> dict[str, Any]:

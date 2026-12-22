@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,7 +20,8 @@ from typing import Any, Protocol
 import requests
 from PIL import Image
 
-from .moonraker import MoonrakerClient, PrinterState
+from .moonraker import PrinterState
+from .printer_client import PrinterClient
 from .rasterizer import (
     BBOX_MARGIN_MM,
     NOZZLE_WIDTH_MM,
@@ -123,11 +124,13 @@ class RasterFrameSource:
         px_per_mm: float = PX_PER_MM,
         margin_mm: float = BBOX_MARGIN_MM,
         nozzle_width_mm: float = NOZZLE_WIDTH_MM,
+        client: PrinterClient | None = None,
     ) -> None:
         self.gcode_path = Path(gcode_path)
         self.px_per_mm = px_per_mm
         self.margin_mm = margin_mm
         self.nozzle_width_mm = nozzle_width_mm
+        self._client = client
         self._layers: dict[int, list[Any]] = {}
         self._bbox: tuple[float, float, float, float] | None = None
         if self.gcode_path.is_file():
@@ -149,11 +152,29 @@ class RasterFrameSource:
     def describe(self) -> str:
         return "raster"
 
-    def frame(self, layer: int, attempt: int) -> bytes:
+    def frame(
+        self,
+        layer: int,
+        attempt: int,
+        *,
+        extrude_factor: float | None = None,
+    ) -> bytes:
         if not self.has_path_data or self._bbox is None or layer not in self._layers:
             return b""
+        factor = (
+            float(extrude_factor)
+            if extrude_factor is not None
+            else (
+                float(self._client.state().extrude_factor)
+                if self._client is not None
+                else 1.0
+            )
+        )
+        segments = self._layers[layer]
+        if abs(factor - 1.0) > 1e-9:
+            segments = [replace(seg, de=seg.de * factor) for seg in segments]
         rendered = render_parsed_layer(
-            self._layers[layer],
+            segments,
             layer,
             self._bbox,
             px_per_mm=self.px_per_mm,
@@ -222,7 +243,7 @@ def _head_clear_of_part(
 class CaptureNode:
     def __init__(
         self,
-        client: MoonrakerClient,
+        client: PrinterClient,
         frame_source: FrameSource,
         *,
         runs_dir: str | Path,
@@ -241,7 +262,12 @@ class CaptureNode:
 
     def capture(self, layer: int, attempt: int = 1) -> CaptureBundle:
         state: PrinterState = self.client.state()
-        raw_blob = self.frame_source.frame(layer, attempt)
+        if isinstance(self.frame_source, RasterFrameSource):
+            raw_blob = self.frame_source.frame(
+                layer, attempt, extrude_factor=state.extrude_factor
+            )
+        else:
+            raw_blob = self.frame_source.frame(layer, attempt)
         source_kind = self.frame_source.describe()
         png_bytes = (
             _normalize_to_png_bytes(raw_blob)

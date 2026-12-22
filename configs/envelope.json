@@ -2,6 +2,11 @@
   "version": "env-2026-12-10-proposed",
   "status": "PROPOSED. Not approved by the lab technician. Dry run only until it is signed off.",
   "allowlist": ["M221", "M220", "M104", "SET_GCODE_OFFSET"],
+  "allowlists_by_backend": {
+    "moonraker": ["M221", "M220", "M104", "SET_GCODE_OFFSET"],
+    "mock": ["M221", "M220", "M104", "SET_GCODE_OFFSET"],
+    "serial": ["M221", "M220", "M104", "M206"]
+  },
   "flow": {"min": 90, "max": 110},
   "speed": {"min": 80, "max": 110},
   "hotend": {"max_delta_c": 15, "max_abs_c": 260},

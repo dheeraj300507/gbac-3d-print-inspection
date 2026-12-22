@@ -22,7 +22,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Moonraker and sends nothing, live sends."
         ),
     )
-    parser.add_argument("--mode", choices=("mock", "dryrun", "live", "software_loop"))
+    parser.add_argument(
+        "--mode",
+        choices=("mock", "dryrun", "live", "software_loop", "serial"),
+    )
+    parser.add_argument("--port", default=None, help="serial port for --mode serial (e.g. COM8)")
+    parser.add_argument("--baud", type=int, default=None, help="serial baud rate (default 250000)")
+    parser.add_argument(
+        "--print",
+        dest="print_gcode",
+        type=Path,
+        default=None,
+        help="G-code file to stream in serial mode",
+    )
     parser.add_argument(
         "--software-loop",
         action="store_true",
@@ -58,20 +70,38 @@ def apply_args(config, args: argparse.Namespace):
             raise ConfigError(
                 f"cannot combine --software-loop with --mode {args.mode!r}"
             )
-        config = replace(config, mode="software_loop", software_loop=True)
+        config = replace(
+            config,
+            mode="software_loop",
+            software_loop=True,
+            printer="mock",
+            camera=replace(config.camera, top_url=None, front_url=None),
+        )
     elif args.mode:
-        config = config.with_mode(args.mode)
+        if args.mode == "serial":
+            config = replace(config, mode="serial", printer="serial")
+        else:
+            config = config.with_mode(args.mode)
     if config.mode == "software_loop" and not config.software_loop:
         raise ConfigError(
             "software_loop mode cannot be entered implicitly; pass --software-loop"
         )
+    if getattr(args, "port", None):
+        config = replace(config, serial_port=args.port)
+    if getattr(args, "baud", None) is not None:
+        config = replace(config, serial_baud=args.baud)
+    print_gcode = getattr(args, "print_gcode", None)
+    if print_gcode and args.gcode and Path(print_gcode) != Path(args.gcode):
+        raise ConfigError("cannot combine --print and --gcode with different paths")
     if args.job:
         config = config.with_job(Job.load(args.job))
     if args.envelope:
         config = replace(config, envelope_path=args.envelope)
     if args.frames_dir:
         config = replace(config, frames_dir=args.frames_dir)
-    if args.gcode:
+    if print_gcode:
+        config = replace(config, gcode_path=print_gcode)
+    elif args.gcode:
         config = replace(config, gcode_path=args.gcode)
     if args.runs_dir:
         config = replace(config, runs_dir=args.runs_dir)
@@ -99,12 +129,23 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         pipeline = Pipeline.build(config, run_id=args.run_id)
-        if config.mode not in ("mock", "software_loop"):
-            pipeline.client.assert_ready()
-            pipeline.client.assert_objects()
+        pipeline.preflight()
         summary = pipeline.run(args.max_layer)
     except (ConfigError, MoonrakerError, FrameMissing) as exc:
         print(f"stopped: {exc}", file=sys.stderr)
+        detail = getattr(exc, "execution_result", None)
+        if (
+            isinstance(detail, dict)
+            and "lines_sent" in detail
+            and "layer" in detail
+        ):
+            print(
+                f"abort detail: lines_sent={detail.get('lines_sent')} "
+                f"layer={detail.get('layer')} "
+                f"last_reply={detail.get('last_reply')!r} "
+                f"error={detail.get('error')!r}",
+                file=sys.stderr,
+            )
         return 1
     print(json.dumps(summary, indent=2, default=str))
     return 0

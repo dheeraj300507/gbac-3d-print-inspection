@@ -51,6 +51,10 @@ REASON_CODES = frozenset(
         "mechanical_defect",
         "safety_flag",
         "retry_cap",
+        "printer_unreachable",
+        "printer_auth_error",
+        "printer_http_error",
+        "readback_failed",
     }
 )
 
@@ -75,10 +79,13 @@ class HumanFlag:
     created_at: str = field(default_factory=lambda: datetime.now().astimezone().isoformat(timespec="seconds"))
     cleared_at: str | None = None
     cleared_by: str | None = None
+    reason_code: str | None = None
 
     def __post_init__(self) -> None:
         if self.reason not in HUMAN_REASONS:
             raise ValueError(f"unknown human flag reason {self.reason!r}")
+        if self.reason_code is not None and self.reason_code not in REASON_CODES:
+            raise ValueError(f"unknown reason code {self.reason_code!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +93,7 @@ class HumanFlag:
             "images": list(self.images),
             "vision_observation": self.vision_observation,
             "reason": self.reason,
+            "reason_code": self.reason_code,
             "printer_state": self.printer_state,
             "created_at": self.created_at,
             "cleared_at": self.cleared_at,

@@ -11,7 +11,13 @@ from pathlib import Path
 
 from PIL import Image
 
-from gbac.api import compute_accuracy, create_server, get_run_detail, list_runs
+from gbac.api import (
+    _runtime_provenance,
+    compute_accuracy,
+    create_server,
+    get_run_detail,
+    list_runs,
+)
 from gbac.config import Job, RunConfig
 from gbac.pipeline import Pipeline
 from gbac.vision import CannedVision
@@ -252,6 +258,13 @@ def test_list_runs_and_run_detail_preserve_missing_fields(tmp_path: Path) -> Non
     assert layer25["verifier"]["score"] is None
     assert layer25["printer_state"] is None
 
+    assert len(detail["logs"]) == 9
+    assert detail["logs"][0]["tag"] == "CAM"
+    assert detail["logs"][1]["tag"] == "VLM"
+    assert detail["logs"][5]["tag"] == "CMD"
+    assert "M221 S105" in detail["logs"][5]["message"]
+    assert detail["logs"][-1]["tag"] == "INFO"
+
 
 def test_rasterizer_pipeline_writes_byte_identical_png_for_vision_and_api(
     tmp_path: Path,
@@ -463,3 +476,269 @@ def test_http_server_endpoints_and_read_only_methods(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_api_exposes_runtime_mode_planner_and_canned_run_source(
+    tmp_path: Path, monkeypatch
+) -> None:
+    runs_dir = tmp_path / "runs"
+    run_id = "run_20261214T083500_mockcanned"
+    _write_audit(run_dir := runs_dir / run_id, _sample_events(run_id, frames_recorded=False))
+
+    monkeypatch.setenv("GBAC_MODE", "mock")
+    monkeypatch.setenv("PLANNER_BASE_URL", "")
+    monkeypatch.setenv("LLM_BASE_URL", "")
+
+    server = create_server(runs_dir, port=0)
+    host, port = server.server_address
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://{host}:{port}"
+
+    try:
+        status, runs_payload = _http_get_json(f"{base}/api/runs")
+        assert status == 200
+        assert runs_payload["runtime"]["mode"] == "mock"
+        assert runs_payload["runtime"]["planner_url_configured"] is False
+        assert "not approved" in runs_payload["runtime"]["envelope_status"].lower()
+        assert runs_payload["runs"][0]["run_source"] == "canned"
+        assert runs_payload["runs"][0]["planner_source"] == "canned"
+        assert runs_payload["runs"][0]["transport"] == "mock"
+        assert runs_payload["runs"][0]["guard_source"] == "scripted_mock_guard"
+
+        status, detail = _http_get_json(f"{base}/api/runs/{run_id}")
+        assert status == 200
+        assert detail["runtime"]["mode"] == "mock"
+        assert detail["run_source"] == "canned"
+        assert detail["planner_source"] == "canned"
+        assert detail["guard_source"] == "scripted_mock_guard"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_api_exposes_guard_threshold_and_source_from_run_record(
+    tmp_path: Path, monkeypatch
+) -> None:
+    gcode_file = ROOT / "fixtures" / "frames" / "00-neptune4pro-detect-under-extrude.gcode"
+    empty_frames = tmp_path / "empty_frames"
+    empty_frames.mkdir()
+    runs_dir = tmp_path / "runs"
+
+    monkeypatch.setenv("GUARD_THRESHOLD", "")
+    # 1) Mock run with GUARD_THRESHOLD=0.02 configured -> run record keeps threshold and marks scripted_mock_guard.
+    mock_cfg = RunConfig(
+        mode="mock",
+        job=Job.load(ROOT / "configs" / "job.example.json"),
+        frames_dir=empty_frames,
+        gcode_path=gcode_file,
+        runs_dir=runs_dir,
+        envelope_path=ROOT / "configs" / "envelope.json",
+        guard_threshold=0.02,
+        inspect_every_layers=5,
+        fix_delay_layers=5,
+    )
+    mock_summary = Pipeline.build(mock_cfg, run_id="run_20261214T085000_mockgt").run(max_layer=20)
+    assert mock_summary["guard_threshold"] == 0.02
+    assert mock_summary["guard_source"] == "scripted_mock_guard"
+
+    detail_mock = get_run_detail(runs_dir, "run_20261214T085000_mockgt")
+    assert detail_mock["guard_threshold"] == 0.02
+    assert detail_mock["guard_source"] == "scripted_mock_guard"
+    layer15 = next(item for item in detail_mock["layers"] if item["layer"] == 15)
+    assert layer15["guard"]["reason"] == "scripted_mock_guard"
+
+    # 2) Non-mock software_loop run with GUARD_THRESHOLD=0.02 -> measurement_guard with threshold_used=0.02.
+    sw_cfg = RunConfig(
+        mode="software_loop",
+        software_loop=True,
+        job=Job.load(ROOT / "configs" / "job.example.json"),
+        frames_dir=empty_frames,
+        gcode_path=gcode_file,
+        runs_dir=runs_dir,
+        envelope_path=ROOT / "configs" / "envelope.json",
+        guard_threshold=0.02,
+        inspect_every_layers=5,
+        fix_delay_layers=5,
+    )
+    sw_pipe = Pipeline.build(sw_cfg, run_id="run_20261214T085001_swgt")
+    sw_pipe.vision = CannedVision(ROOT / "fixtures" / "canned_vision.json")
+    sw_summary = sw_pipe.run(max_layer=15)
+    assert sw_summary["guard_threshold"] == 0.02
+    assert sw_summary["guard_source"] == "measurement_guard"
+
+    detail_sw = get_run_detail(runs_dir, "run_20261214T085001_swgt")
+    assert detail_sw["guard_threshold"] == 0.02
+    assert detail_sw["guard_source"] == "measurement_guard"
+    sw_l15 = next(item for item in detail_sw["layers"] if item["layer"] == 15)
+    assert sw_l15["guard"]["threshold_used"] == 0.02
+
+
+def test_serial_transport_runtime_provenance_and_dashboard_label(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    import subprocess
+
+    monkeypatch.setenv("GBAC_MODE", "dryrun")
+    monkeypatch.setenv("GBAC_PRINTER", "serial")
+    monkeypatch.setenv("GBAC_SERIAL_PORT", "COM8")
+    assert _runtime_provenance()["transport"] == "serial"
+
+    monkeypatch.setenv("GBAC_MODE", "mock")
+    monkeypatch.setenv("GBAC_PRINTER", "")
+    assert _runtime_provenance()["transport"] == "mock"
+
+    monkeypatch.setenv("GBAC_MODE", "dryrun")
+    monkeypatch.setenv("GBAC_PRINTER", "")
+    assert _runtime_provenance()["transport"] == "http"
+
+    runs_dir = tmp_path / "runs"
+    run_id = "run_20261214T211000_serial"
+    events = _sample_events(run_id, frames_recorded=False)
+    events[-1]["payload"]["transport"] = "serial"
+    events[-1]["payload"]["no_printer"] = False
+    _write_audit(runs_dir / run_id, events)
+
+    runs = list_runs(runs_dir)
+    assert runs[0]["transport"] == "serial"
+    detail = get_run_detail(runs_dir, run_id)
+    assert detail["transport"] == "serial"
+
+    node_exe = shutil.which("node")
+    esbuild_dir = ROOT / "dashboard" / "node_modules" / "esbuild"
+    assert node_exe is not None and esbuild_dir.exists()
+
+    script = (
+        "const fs = require('fs');\n"
+        "const esbuild = require('./node_modules/esbuild');\n"
+        "const src = fs.readFileSync('src/App.jsx', 'utf8');\n"
+        "const out = esbuild.transformSync(src, { loader: 'jsx', format: 'cjs' }).code;\n"
+        "const m = { exports: {} };\n"
+        "const fn = new Function('exports', 'require', 'module', out);\n"
+        "fn(m.exports, (id) => (id.startsWith('.') || id === 'react' || id === 'lucide-react' ? {} : require(id)), m);\n"
+        "const { resolveRunTransport, formatTransportLabel } = m.exports;\n"
+        "const serialRun = JSON.parse(process.argv[1]);\n"
+        "const outObj = {\n"
+        "  serial: formatTransportLabel(resolveRunTransport(serialRun, { transport: 'serial' }, serialRun.mode)),\n"
+        "  serialRunOnly: formatTransportLabel(resolveRunTransport(serialRun, null, 'live')),\n"
+        "  mock: formatTransportLabel(resolveRunTransport({ transport: 'mock' }, null, 'mock')),\n"
+        "  http: formatTransportLabel(resolveRunTransport({ transport: 'http' }, null, 'live')),\n"
+        "  unknown: formatTransportLabel(resolveRunTransport({}, null, 'live')),\n"
+        "};\n"
+        "console.log(JSON.stringify(outObj));\n"
+    )
+    proc = subprocess.run(
+        [node_exe, "-e", script, json.dumps(detail)],
+        cwd=ROOT / "dashboard",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    labels = json.loads(proc.stdout)
+
+    for key in ("serial", "serialRunOnly"):
+        label = labels[key]
+        assert "SERIAL" in label
+        assert "SerialPrinterClient" in label
+        assert "Moonraker" not in label
+        assert "HttpTransport" not in label
+
+    assert "MOCK" in labels["mock"] and "MockTransport" in labels["mock"]
+    assert "MOONRAKER" in labels["http"] and "HttpTransport" in labels["http"]
+    assert labels["unknown"] == "Not recorded"
+    assert "Moonraker" not in labels["unknown"]
+
+
+def test_truncated_audit_line_does_not_break_runs_or_detail(tmp_path: Path) -> None:
+    good_id = "run_good"
+    bad_id = "run_truncated"
+    _write_audit(tmp_path / good_id, _sample_events(good_id))
+
+    bad_dir = tmp_path / bad_id
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    valid_lines = [json.dumps(e) for e in _sample_events(bad_id)[:2]]
+    (bad_dir / "audit.jsonl").write_text(
+        "\n".join(valid_lines) + '\n{"ts": "2026-12-16T00:00:00Z", "broken\n',
+        encoding="utf-8",
+    )
+
+    runs = list_runs(tmp_path)
+    assert len(runs) == 2
+    by_id = {item["run_id"]: item for item in runs}
+    assert by_id[good_id]["corrupt_lines"] == 0
+    assert by_id[bad_id]["corrupt_lines"] == 1
+    assert by_id[bad_id]["audit_truncated"] is True
+
+    detail = get_run_detail(tmp_path, bad_id)
+    assert detail["corrupt_lines"] == 1
+    assert detail["audit_truncated"] is True
+    assert len(detail["layers"]) == 1
+
+
+def test_api_readback_check_detects_verified_and_mismatch(tmp_path: Path) -> None:
+    run_id = "run_readback_check"
+    events = _sample_events(run_id)
+    # Give layer 25 a matching extrude_factor=1.05 for M221 S105 sent on layer 20.
+    events[6]["payload"]["state"] = {
+        "extrude_factor": 1.05,
+        "speed_factor": 1.0,
+        "hotend_target": 205.0,
+    }
+    _write_audit(tmp_path / run_id, events)
+    detail = get_run_detail(tmp_path, run_id)
+    layer20 = next(item for item in detail["layers"] if item["layer"] == 20)
+    assert layer20["execution"]["readback_check"]["status"] == "verified"
+    assert layer20["execution"]["readback_check"]["observed"]["flow_pct"] == 105.0
+
+    # Now verify mismatch detection when printer ignored M221 S105 (still 1.00).
+    run_bad = "run_readback_mismatch"
+    events_bad = _sample_events(run_bad)
+    events_bad[6]["payload"]["state"] = {"extrude_factor": 1.00}
+    _write_audit(tmp_path / run_bad, events_bad)
+    detail_bad = get_run_detail(tmp_path, run_bad)
+    layer20_bad = next(item for item in detail_bad["layers"] if item["layer"] == 20)
+    assert layer20_bad["execution"]["readback_check"]["status"] == "mismatch"
+
+
+def test_dashboard_format_helpers_for_executor_and_parse_failed() -> None:
+    import shutil
+    import subprocess
+
+    node_exe = shutil.which("node")
+    assert node_exe is not None
+    script = (
+        "const fs = require('fs');\n"
+        "const esbuild = require('./node_modules/esbuild');\n"
+        "const src = fs.readFileSync('src/lib/format.js', 'utf8');\n"
+        "const out = esbuild.transformSync(src, { loader: 'js', format: 'cjs' }).code;\n"
+        "const m = { exports: {} };\n"
+        "new Function('exports', 'require', 'module', out)(m.exports, require, m);\n"
+        "const { formatRecommendation, recommendationTone, classifyVisionStatus } = m.exports;\n"
+        "const res = {\n"
+        "  execRec: formatRecommendation({ next: 'executor' }, null, null),\n"
+        "  execApplied: formatRecommendation({ next: 'executor' }, null, null, { sent: ['M221 S105'] }),\n"
+        "  execTone: recommendationTone({ next: 'executor' }, null, null),\n"
+        "  humanRec: formatRecommendation({ next: 'human' }, null, null),\n"
+        "  humanTone: recommendationTone({ next: 'human' }, null, null),\n"
+        "  parseFail: classifyVisionStatus({ parse_ok: false, assessable: false, defect_class: null }, { route: 'escalate' }),\n"
+        "  cleanPass: classifyVisionStatus({ parse_ok: true, assessable: true, defect_class: 'clean' }, { route: 'resume' }),\n"
+        "};\n"
+        "console.log(JSON.stringify(res));\n"
+    )
+    proc = subprocess.run(
+        [node_exe, "-e", script],
+        cwd=ROOT / "dashboard",
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["execRec"] == "APPLY BOUNDED FIX"
+    assert res["execApplied"] == "BOUNDED FIX APPLIED"
+    assert res["execTone"] == "action"
+    assert res["humanRec"] == "ESCALATE TO HUMAN"
+    assert res["humanTone"] == "escalate"
+    assert res["parseFail"]["isPass"] is False
+    assert res["parseFail"]["kind"] == "parse_failed"
+    assert res["cleanPass"]["isPass"] is True

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -125,11 +126,10 @@ class FixPlan:
 class CannedPlanner:
     """Fixture-driven stand-in. `default` is used unless the layer has an entry."""
 
-    source = "scripted"
-
-    def __init__(self, fixture: str | Path) -> None:
+    def __init__(self, fixture: str | Path, *, source: str = "scripted") -> None:
         with open(fixture, "r", encoding="utf-8") as handle:
             data = json.load(handle)
+        self.source = source
         self.default: dict[str, Any] = data["default"]
         self.by_layer: dict[str, dict[str, Any]] = {
             str(k): v for k, v in data.get("by_layer", {}).items()
@@ -149,7 +149,7 @@ class CannedPlanner:
             model="canned",
             total_layers=int(context["job"]["total_layers"]),
             fix_delay_layers=int(context["constraints"]["fix_layer"]) - layer,
-            source="scripted",
+            source=self.source,
             prompt=None,
             prompt_hash="sha256:canned",
         )
@@ -311,8 +311,12 @@ class HttpPlanner:
         call_id: str | None = None
         if isinstance(exchanges, list) and exchanges:
             last_ex = exchanges[-1]
-            if isinstance(last_ex, Mapping) and last_ex.get("response_id"):
-                call_id = str(last_ex["response_id"])
+            if isinstance(last_ex, Mapping):
+                raw_id = last_ex.get("call_id") or last_ex.get("response_id")
+                if raw_id:
+                    call_id = str(raw_id)
+        if call_id is None:
+            call_id = f"call_{secrets.token_hex(8)}"
 
         layer = int(context["layer"])
         return FixPlan.from_reply(

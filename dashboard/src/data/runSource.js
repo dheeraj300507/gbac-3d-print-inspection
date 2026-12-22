@@ -474,6 +474,17 @@ function adaptApiRun(detail) {
             region: item.vision.region ?? null,
             severity: item.vision.severity ?? null,
             confidence: item.vision.confidence ?? null,
+            assessable:
+              report.assessable !== undefined ? report.assessable : null,
+            location: report.location ?? null,
+            evidence: Array.isArray(report.evidence) ? report.evidence : [],
+            hypotheses: Array.isArray(report.hypotheses)
+              ? report.hypotheses
+              : [],
+            temporal: report.temporal ?? null,
+            image_limits: Array.isArray(report.image_limits)
+              ? report.image_limits
+              : [],
             summary: report.summary ?? null,
           }
         : null,
@@ -481,6 +492,7 @@ function adaptApiRun(detail) {
       guard: item.guard ?? null,
       plan: item.plan ?? null,
       command_sent: item.command_sent ?? null,
+      execution: item.execution ?? null,
       verifier: item.verifier
         ? {
             ...item.verifier,
@@ -495,6 +507,9 @@ function adaptApiRun(detail) {
           }
         : null,
       printer_state: item.printer_state ?? null,
+      decision: item.decision ?? null,
+      human_flag: item.human_flag ?? null,
+      ground_truth: item.ground_truth ?? null,
       geometry: {
         synthetic: false,
         part_size_mm: null,
@@ -511,13 +526,26 @@ function adaptApiRun(detail) {
     frames_recorded: Boolean(detail.frames_recorded),
     started_at: detail.started_at ?? null,
     mode: detail.mode ?? null,
-    software_loop: Boolean(detail.software_loop || detail.mode === "software_loop"),
-    no_printer: Boolean(detail.no_printer || detail.mode === "mock" || detail.mode === "software_loop"),
+    run_source: detail.run_source ?? null,
+    transport: detail.transport ?? null,
+    software_loop: Boolean(detail.software_loop),
+    no_printer: Boolean(detail.no_printer),
     vision_source: detail.vision_source ?? null,
     vision_model: detail.vision_model ?? null,
     planner_source: detail.planner_source ?? null,
     planner_model: detail.planner_model ?? null,
+    planner_url_configured:
+      detail.planner_url_configured !== undefined
+        ? detail.planner_url_configured
+        : null,
+    guard_threshold:
+      detail.guard_threshold !== undefined ? detail.guard_threshold : null,
+    guard_source: detail.guard_source ?? null,
+    summary: detail.summary ?? null,
+    runtime: detail.runtime ?? null,
     final_outcome: detail.final_outcome ?? null,
+    corrupt_lines: detail.corrupt_lines ?? 0,
+    audit_truncated: Boolean(detail.audit_truncated),
     printer_specs: {
       name: "Recorded Run",
       bed_mm: [225, 225, 265],
@@ -525,13 +553,18 @@ function adaptApiRun(detail) {
       layer_height_mm: null,
     },
     layers: adaptedLayers,
+    logs: Array.isArray(detail.logs) ? detail.logs : [],
   };
 }
 
-export async function loadDashboardSnapshot(requestedRunId = null) {
+export async function loadDashboardSnapshot(
+  requestedRunId = null,
+  { includeAccuracy = true } = {}
+) {
   if (USE_FAKE_DATA) {
     return {
       isSynthetic: true,
+      runtime: null,
       runs: [
         {
           run_id: FAKE_RUN.run_id,
@@ -552,19 +585,21 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
     };
   }
 
-  const [runsRes, accRes] = await Promise.all([
-    fetch("/api/runs"),
-    fetch("/api/accuracy"),
-  ]);
+  const runsRes = await fetch("/api/runs");
   if (!runsRes.ok) {
     throw new Error(`/api/runs returned HTTP ${runsRes.status}`);
   }
   const runsPayload = await runsRes.json();
   const runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
+  const runtime = runsPayload.runtime ?? null;
 
-  const accuracy = accRes.ok
-    ? await accRes.json()
-    : { has_ground_truth: false, runs_total: runs.length, runs_with_ground_truth: 0, classes: [] };
+  let accuracy = null;
+  if (includeAccuracy) {
+    const accRes = await fetch("/api/accuracy");
+    accuracy = accRes.ok
+      ? await accRes.json()
+      : { has_ground_truth: false, runs_total: runs.length, runs_with_ground_truth: 0, classes: [] };
+  }
 
   let targetRunId = requestedRunId;
   if (!targetRunId || !runs.some((r) => r.run_id === targetRunId)) {
@@ -575,6 +610,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
   if (!targetRunId) {
     return {
       isSynthetic: false,
+      runtime,
       runs: [],
       run: null,
       accuracy,
@@ -589,6 +625,7 @@ export async function loadDashboardSnapshot(requestedRunId = null) {
 
   return {
     isSynthetic: false,
+    runtime: detailPayload.runtime ?? runtime,
     runs,
     run: adaptApiRun(detailPayload),
     accuracy,

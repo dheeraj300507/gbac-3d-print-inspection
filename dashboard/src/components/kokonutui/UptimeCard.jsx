@@ -24,11 +24,22 @@ export function UptimeCard({
   flowLivePct,
   speedLivePct,
   onSelectLayer,
+  isSimulated = false,
 }) {
   const zOffset = printerState?.z_offset_mm;
 
   return (
     <div className="space-y-4">
+      {isSimulated && (
+        <div className="border border-[var(--hairline-strong)] bg-[var(--bg-base)] px-3 py-2">
+          <div className="font-mono-duty text-[10px] font-semibold tracking-[0.06em] text-[var(--text-primary)] uppercase">
+            SIMULATED · MOCK TRANSPORT (NO PRINTER ATTACHED)
+          </div>
+          <div className="font-structure mt-0.5 text-[11px] text-[var(--text-secondary)]">
+            Readings below come from in-process MockTransport stub state, not real Klipper hardware.
+          </div>
+        </div>
+      )}
       <div>
         <div className="mb-1.5 flex items-center justify-between text-[11px]">
           <span className="font-structure uppercase tracking-[0.06em] text-[var(--text-secondary)]">

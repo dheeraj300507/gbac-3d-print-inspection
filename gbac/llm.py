@@ -12,10 +12,11 @@ import base64
 import copy
 import http.client
 import json
+import secrets
 import socket
 import urllib.error
 import urllib.request
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
 
@@ -132,6 +133,19 @@ def _is_timeout_exception(exc: BaseException) -> bool:
     return "timed out" in str(exc).lower()
 
 
+def _new_call_id() -> str:
+    return f"call_{secrets.token_hex(8)}"
+
+
+def _header_call_id(headers: Mapping[str, str] | None) -> str | None:
+    if not headers:
+        return None
+    for name, val in headers.items():
+        if name.lower() in ("x-request-id", "request-id") and str(val).strip():
+            return str(val).strip()
+    return None
+
+
 class LLMClient:
     """Small OpenAI-compatible chat completions client over stdlib HTTP."""
 
@@ -164,14 +178,17 @@ class LLMClient:
         return drained
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "OpenAI/Python",
+        }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
     def _post_once(
         self, url: str, body: dict[str, Any]
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, str | None]:
         payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(
             url, data=payload, headers=self._headers(), method="POST"
@@ -180,10 +197,12 @@ class LLMClient:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
                 status = int(resp.status)
                 text = resp.read().decode("utf-8", errors="replace")
-                return status, text
+                req_id = _header_call_id(getattr(resp, "headers", None))
+                return status, text, req_id
         except urllib.error.HTTPError as exc:
             text = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-            return int(exc.code), text
+            req_id = _header_call_id(getattr(exc, "headers", None))
+            return int(exc.code), text, req_id
         except (TimeoutError, socket.timeout) as exc:
             raise LLMTimeoutError(
                 f"POST {url} timed out after {self.timeout_s:g}s"
@@ -197,19 +216,22 @@ class LLMClient:
 
     def _post_with_retries(
         self, url: str, body: dict[str, Any]
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, str | None]:
         attempts = 1 + self.retries
         last_exc: LLMError | None = None
         for attempt in range(attempts):
             try:
-                status, text = self._post_once(url, body)
+                status, text, req_id = self._post_once(url, body)
             except (LLMTimeoutError, LLMHttpError) as exc:
+                cid = _new_call_id()
                 self.exchanges.append(
                     {
                         "url": url,
                         "request": sanitize_request(body),
                         "status_code": getattr(exc, "status_code", None),
                         "raw_response": None,
+                        "response_id": cid,
+                        "call_id": cid,
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 )
@@ -219,17 +241,20 @@ class LLMClient:
                 raise
 
             if status >= 500 and attempt + 1 < attempts:
+                cid = req_id or _new_call_id()
                 self.exchanges.append(
                     {
                         "url": url,
                         "request": sanitize_request(body),
                         "status_code": status,
                         "raw_response": text,
+                        "response_id": cid,
+                        "call_id": cid,
                         "error": f"LLMHttpError: {status}",
                     }
                 )
                 continue
-            return status, text
+            return status, text, req_id
         assert last_exc is not None
         raise last_exc
 
@@ -279,29 +304,35 @@ class LLMClient:
             "response_format": response_format,
         }
 
-        status, raw_text = self._post_with_retries(url, body)
+        status, raw_text, req_id = self._post_with_retries(url, body)
         used_body = body
         if not self._force_json_object and status in (400, 422):
+            cid = req_id or _new_call_id()
             self.exchanges.append(
                 {
                     "url": url,
                     "request": sanitize_request(body),
                     "status_code": status,
                     "raw_response": raw_text,
+                    "response_id": cid,
+                    "call_id": cid,
                     "error": f"LLMHttpError: {status} (retrying with json_object)",
                 }
             )
             fallback_body = {**body, "response_format": {"type": "json_object"}}
-            status, raw_text = self._post_with_retries(url, fallback_body)
+            status, raw_text, req_id = self._post_with_retries(url, fallback_body)
             used_body = fallback_body
             if status < 400:
                 self._force_json_object = True
 
+        cid = req_id or _new_call_id()
         exchange: dict[str, Any] = {
             "url": url,
             "request": sanitize_request(used_body),
             "status_code": status,
             "raw_response": raw_text,
+            "response_id": cid,
+            "call_id": cid,
             "error": None,
         }
         self.exchanges.append(exchange)
@@ -317,8 +348,9 @@ class LLMClient:
             err_msg = f"unreadable HTTP JSON reply: {exc}"
             exchange["error"] = f"LLMParseError: {err_msg}"
             raise LLMParseError(err_msg, raw_reply=raw_text) from exc
-        if isinstance(outer, dict) and outer.get("id") is not None:
-            exchange["response_id"] = outer.get("id")
+        if isinstance(outer, dict) and outer.get("id"):
+            exchange["response_id"] = str(outer["id"])
+            exchange["call_id"] = str(outer["id"])
 
         try:
             choices = outer["choices"]

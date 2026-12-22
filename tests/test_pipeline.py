@@ -15,14 +15,14 @@ import pytest
 
 from gbac.audit import AuditLog
 from gbac.capture import CaptureNode, DirectoryFrameSource
-from gbac.config import Job, RunConfig
+from gbac.config import ConfigError, Job, ModelConfig, RunConfig
 from gbac.envelope import Envelope
 from gbac.executor import Executor
 from gbac.guard import ScriptedGuard
 from gbac.moonraker import MoonrakerClient
 from gbac.mock_transport import MockTransport
 from gbac.pipeline import Pipeline
-from gbac.planner import CannedPlanner
+from gbac.planner import CannedPlanner, HttpPlanner
 from gbac.validator import ValidatorState, validate_commands
 from gbac.verifier import DifferenceVerifier, ScriptedVerifier
 from gbac.vision import CannedVision
@@ -264,7 +264,12 @@ def test_non_mock_build_with_no_tolerance_never_returns_better(
     tmp_path: Path, frames_dir: Path, repo_root: Path, mode: str
 ) -> None:
     config = make_config(
-        tmp_path, frames_dir, repo_root, mode=mode, verify_tolerance=None
+        tmp_path,
+        frames_dir,
+        repo_root,
+        mode=mode,
+        verify_tolerance=None,
+        planner=ModelConfig(base_url="http://127.0.0.1:9", model="stub"),
     )
     pipeline = Pipeline.build(config, run_id=f"run_{mode}_notol")
     assert isinstance(pipeline.verifier, DifferenceVerifier)
@@ -355,6 +360,7 @@ def test_configured_tolerance_runs_through_real_verifier_path(
 
     monkeypatch.setenv("GBAC_MODE", "dryrun")
     monkeypatch.setenv("VERIFY_TOLERANCE", "0.015")
+    monkeypatch.setenv("PLANNER_BASE_URL", "http://127.0.0.1:9")
     cfg = from_env(None)
 
     frames = tmp_path / "frames"
@@ -395,6 +401,7 @@ def test_unset_tolerance_through_real_verifier_path_returns_tolerance_unset(
 
     monkeypatch.setenv("GBAC_MODE", "dryrun")
     monkeypatch.setenv("VERIFY_TOLERANCE", "none")
+    monkeypatch.setenv("PLANNER_BASE_URL", "http://127.0.0.1:9")
     cfg = from_env(None)
     assert cfg.verify_tolerance is None
 
@@ -421,3 +428,53 @@ def test_unset_tolerance_through_real_verifier_path_returns_tolerance_unset(
     summary = pipeline.run(max_layer=25)
     assert summary["verifies"] == ["inconclusive"]
     assert pipeline.state["verifies"][0].reason == "tolerance_unset"
+
+
+def test_mock_mode_logs_canned_warning_and_tags_source_canned(
+    tmp_path: Path, frames_dir: Path, repo_root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg = make_config(tmp_path, frames_dir, repo_root, mode="mock")
+    with caplog.at_level("WARNING", logger="gbac.pipeline"):
+        pipe = Pipeline.build(cfg, run_id="run_mock_canned_tag")
+    assert isinstance(pipe.planner, CannedPlanner)
+    assert any("CANNED" in rec.getMessage() or "canned" in rec.getMessage() for rec in caplog.records)
+
+    summary = pipe.run(max_layer=20)
+    assert summary["planner_source"] == "canned"
+    assert summary["run_source"] == "canned"
+    assert summary["mode"] == "mock"
+    proposed = next(r for r in pipe.audit.records() if r["event"] == "plan_proposed")
+    assert proposed["payload"]["source"] == "canned"
+
+
+@pytest.mark.parametrize("mode", ["dryrun", "live"])
+def test_dryrun_and_live_without_planner_url_fail_closed(
+    tmp_path: Path, frames_dir: Path, repo_root: Path, mode: str
+) -> None:
+    cfg = make_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        mode=mode,
+        llm_base_url=None,
+        planner=ModelConfig(base_url=None, model=""),
+    )
+    with pytest.raises(ConfigError, match="PLANNER_BASE_URL"):
+        Pipeline.build(cfg, run_id=f"run_{mode}_no_planner")
+
+
+def test_dryrun_with_planner_url_uses_real_planner(
+    tmp_path: Path, frames_dir: Path, repo_root: Path
+) -> None:
+    cfg = make_config(
+        tmp_path,
+        frames_dir,
+        repo_root,
+        mode="dryrun",
+        planner=ModelConfig(base_url="http://127.0.0.1:9/v1", model="real-planner-model"),
+    )
+    pipe = Pipeline.build(cfg, run_id="run_dryrun_real_planner")
+    assert isinstance(pipe.planner, HttpPlanner)
+    assert pipe.planner.source == "remote"
+    assert pipe.summary()["planner_url_configured"] is True
+    assert pipe.summary()["planner_source"] == "remote"

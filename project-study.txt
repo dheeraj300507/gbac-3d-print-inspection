@@ -1,27 +1,29 @@
+Checked against commit: b47dc08c755d069148d3f40471444cf012238bb8 (+ Steps 1-10 working tree) | Date: 2026-12-15
 This file is updated at the end of every phase, before reporting. If the header phase count is behind the code, the file is out of date.
 
 # GBAC Engineering Study Guide
 
-Last updated: 2026-12-12 | Phases: 19 (0, 1, 1.5, 2, 3, 3.5, 4, 5, 6, 7 Part 2, 7.5, 8, 9, 10, 11, 12B, 13B, 14, 15) | Tests: 207 passed
-A closed-loop defect-detection and bounded-correction pipeline for an Elegoo Neptune 4 class Klipper FDM printer.
+Last updated: 2026-12-15 | Commit: b47dc08c755d069148d3f40471444cf012238bb8 | Phases: 20 (0, 1, 1.5, 2, 3, 3.5, 4, 5, 6, 7 Part 2, 7.5, 8, 9, 10, 11, 12B, 13B, 14, 15, 16) | Tests: 259 passed
+A closed-loop defect-detection and bounded-correction pipeline for Klipper/Moonraker (Elegoo Neptune 4 class) and Marlin USB serial FDM printers behind a shared `PrinterClient` seam.
 
 ## For the assistant reading this
 
-Act as an engineering interviewer and tutor walking the builder through how this project was constructed. Take the phases in order from Phase 0 to Phase 15. For each phase, ask the three questions at the end of that entry one at a time, wait for the learner's answer, and do not reveal answers in advance. After each answer, compare it directly against the decision, reasoning, and implementation recorded in that entry: state what the learner got right, state what they missed, and only move to the next question or phase once those gaps are covered. If the learner asks how a piece works in code, walk through the files, classes, and functions listed in "How it works, in the code" in the exact order given.
+Act as an engineering interviewer and tutor walking the builder through how this project was constructed. Take the phases in order from Phase 0 to Phase 16. For each phase, ask the three questions at the end of that entry one at a time, wait for the learner's answer, and do not reveal answers in advance. After each answer, compare it directly against the decision, reasoning, and implementation recorded in that entry: state what the learner got right, state what they missed, and only move to the next question or phase once those gaps are covered. If the learner asks how a piece works in code, walk through the files, classes, and functions listed in "How it works, in the code" in the exact order given.
 
 ## The system in thirty seconds
 
-On chosen inspection layers during an FDM print, the pipeline captures a top-down frame and reads live printer state from Moonraker, resumes the print pause immediately so model latency is paid while the next layer prints, and sends the frame to a schema-locked vision model. A deterministic code gate filters out unparseable, unassessable, low-confidence, or non-fixable defects before anything reaches a planner model, which may propose a single allowlisted command that a pure-code validator checks all-or-nothing against a numeric safety envelope and a job-wide repeat guard. Approved commands go to Moonraker (or to a withheld proposal log in `dryrun`), and at a later verification layer the comparer scores the repaired zone and records the outcome in SQLite, rolling back and flagging a human if the fix failed or could not be judged.
+On chosen inspection layers during an FDM print, the pipeline captures a top-down frame and reads live printer state through the `PrinterClient` seam (`gbac/printer_client.py`)—from Moonraker on Klipper or from `SerialPrinterClient` (`gbac/serial_transport.py`) driven by host-side `StreamRunner` (`gbac/stream_runner.py`) on Marlin USB serial (previously described as Moonraker-only)—resumes the print pause immediately so model latency is paid while the next layer prints, and sends the frame to a schema-locked vision model. A deterministic code gate filters out unparseable, unassessable, low-confidence, or non-fixable defects, and a pre-execution `MeasurementGuard` checks roughness and baseline direction before anything reaches a planner model, which may propose a single allowlisted command that a pure-code validator checks all-or-nothing against a numeric safety envelope and a job-wide repeat guard. Approved commands go to the active `PrinterClient` (`live`/`mock`) or to a withheld proposal log in `dryrun`, with `MoonrakerError` failures classified by typed `kind` (`unreachable`, `auth_error`, `http_error`, `readback_failed`), and at a later verification layer the comparer scores the repaired zone and records the outcome in SQLite, rolling back and flagging a human if the fix failed or could not be judged.
 
 | Stage | Node | Authority | What it does |
 |---|---|---|---|
-| 1 | Capture | Code | Snapshots the top frame and reads `PrinterState` from Moonraker |
-| 2 | Vision | VLM | Classifies surface defect against `vision_report.schema.json` with 1 repair retry |
+| 1 | Capture | Code | Snapshots the top frame and reads `PrinterState` from `PrinterClient` (Moonraker or Marlin serial) |
+| 2 | Vision | VLM | Classifies surface defect against `vision_report.schema.json` (pixels-only `job={}` in `RemoteVision`) |
 | 3 | Gate | Code | Checks `parse_ok`, `assessable`, `confidence`, `pending_rollback`, and `fixable_classes` |
+| 3.5 | Guard | Code | `MeasurementGuard` checks `guard_threshold`, zone roughness, and baseline worsening before planning |
 | 4 | Info | Code | Builds `PlannerContext` with live state, job metadata, bounds, and capped history |
 | 5 | Planner | LLM | Proposes 1 allowlisted command + rationale (or `wait`/`escalate_human`) |
 | 6 | Validator | Code | Enforces allowlist, numeric envelope, cycle cap, and `repeated_fix` guard |
-| 7 | Executor | Code | Sends validator-approved commands (`live`/`mock`) or withholds to `proposed.jsonl` (`dryrun`) |
+| 7 | Executor | Code | Sends validator-approved commands via `PrinterClient` (`live`/`mock`) or withholds to `proposed.jsonl` (`dryrun`) |
 | 8 | Verifier | Code | Compares defect vs fix frame via `delta_roughness` against per-region tolerance |
 | 9 | Supervisor | Code | Routes next state, rolls back failed fixes, flags humans, writes JSONL audit + SQLite |
 
@@ -31,13 +33,16 @@ On chosen inspection layers during an FDM print, the pipeline captures a top-dow
 |---|---|---|
 | JSON contracts (frozen schemas + validator wrapper) | built | `gbac/schemas/*.schema.json`, `gbac/contracts.py` |
 | Safety envelope loader & action menu | built | `configs/envelope.json`, `gbac/envelope.py` |
-| Runtime configuration & `.env` loader | built | `gbac/config.py`, `.env.example` |
+| Runtime configuration & `.env` loader | built (includes `GBAC_PRINTER`, `GBAC_SERIAL_*`, `GBAC_FIRST_CAPTURE_LAYER`, `GBAC_PARK_*`, `GUARD_THRESHOLD`) | `gbac/config.py`, `.env.example` |
 | Append-only JSONL audit log | built | `gbac/audit.py` |
-| Moonraker HTTP client & in-process mock transport | built (mock is test stub) | `gbac/moonraker.py`, `gbac/mock_transport.py` |
+| `PrinterClient` protocol seam | built | `gbac/printer_client.py` |
+| Moonraker HTTP client & in-process mock transport | built (mock is test stub; `MoonrakerError.kind` typed) | `gbac/moonraker.py`, `gbac/mock_transport.py` |
+| Marlin USB serial transport (`SerialPrinterClient`) | built (verified against `FakeMarlinSerial`; `tools/probe_printer.py` diagnostic separate) | `gbac/serial_transport.py` |
+| Host-side G-code `StreamRunner` & capture windows | built | `gbac/stream_runner.py` |
 | Frame capture & frame sources (replay, HTTP, raster, none) | built (no live camera tested) | `gbac/capture.py` |
 | Stdlib OpenAI-compatible HTTP client | built (tested against local `http.server`) | `gbac/llm.py` |
 | Vision node (`VisionSource`: `ScriptedVision`, `NoVision`, `RemoteVision`) | built (smoke-checked unconfigured without live keys) | `gbac/vision.py` |
-| Gate & Supervisor deterministic state routing | built | `gbac/gate.py`, `gbac/supervisor.py` |
+| Gate, MeasurementGuard & Supervisor deterministic state routing | built | `gbac/gate.py`, `gbac/guard.py`, `gbac/supervisor.py` |
 | Info context builder & bounded history reader | built | `gbac/info.py` |
 | Planner node (`CannedPlanner` + `HttpPlanner` allowlist check) | built | `gbac/planner.py` |
 | Pure-code command validator & `repeated_fix` guard | built | `gbac/validator.py` |
@@ -47,14 +52,14 @@ On chosen inspection layers during an FDM print, the pipeline captures a top-dow
 | 8x supersampled flow-modulated G-code rasterizer | built | `gbac/rasterizer.py` |
 | Versioned SQLite repair history store | built | `gbac/history.py` |
 | Closed-loop state machine & CLI | built | `gbac/pipeline.py`, `gbac/cli.py`, `gbac/__main__.py` |
-| WebSocket layer-change subscriber (`printer.objects.subscribe`) | not started | — |
+| WebSocket layer-change subscriber (`printer.objects.subscribe`) | not started (Marlin serial uses host-side `StreamRunner` instead) | — |
 | Slicer park macro / G-code layer-change generator | not started | — |
 | Live GPU vLLM serving integration & real-camera calibration | stubbed / unverified | `gbac/llm.py`, `gbac/config.py` |
 | Computed ground-truth & fixture generator | built | `gbac/ground_truth.py`, `fixtures/canned_vision.json` |
-| Read-only local dashboard API | built (serves verbatim PNGs from `runs/{id}/frames/` + computed `/api/accuracy`) | `gbac/api.py` |
-| Interactive workstation UI & synchronized 3D twin | built and styled under Phase 9 warm visual system (`USE_FAKE_DATA = false`) | `dashboard/src/styles/tokens.css`, `dashboard/src/App.jsx`, `dashboard/src/components/` |
+| Read-only local dashboard API | built (serves verbatim PNGs from `runs/{id}/frames/` + computed `/api/accuracy`; `_runtime_provenance().transport` reports `"mock"`/`"http"` only while `_summarize_run()` preserves `"serial"`) | `gbac/api.py` |
+| Interactive workstation UI & synchronized 3D twin | built and styled under Phase 9 warm visual system (`USE_FAKE_DATA = false`; transport banner renders `"HTTP Moonraker transport (HttpTransport)."` for non-`"mock"` transports) | `dashboard/src/styles/tokens.css`, `dashboard/src/App.jsx`, `dashboard/src/components/` |
 
-Not proven yet: `HttpPlanner` against a real GPU vLLM endpoint; `RemoteVision` accuracy on real camera photographs (as opposed to monochrome G-code rasters); Moonraker timing and pause durations measured in Klipper `print_time` against the `virtual-klipper` container; real camera frames with sensor noise, focus blur, and lighting variation; the provisional `PROVISIONAL_VERIFY_TOLERANCE` 3-step per-region mapping on real frames; and the proposed numeric limits in `configs/envelope.json` (which are marked PROPOSED and require technician sign-off before `live` mode).
+Not proven yet: `HttpPlanner` against a real GPU vLLM endpoint; `RemoteVision` accuracy on real camera photographs (as opposed to monochrome G-code rasters); closed-loop printing with `SerialPrinterClient` + `StreamRunner` against real Marlin hardware (tested against `FakeMarlinSerial`; serial capabilities/timings were probed separately by `tools/probe_printer.py`); Moonraker timing and pause durations measured in Klipper `print_time` against the `virtual-klipper` container; real camera frames with sensor noise, focus blur, and lighting variation; the provisional `PROVISIONAL_VERIFY_TOLERANCE` 3-step per-region mapping and `PROVISIONAL_RENDER_GUARD_THRESHOLD` (`0.02`) on real frames; and the proposed numeric limits in `configs/envelope.json` (which are marked PROPOSED and require technician sign-off before `live` mode).
 
 ## Glossary
 
@@ -68,6 +73,10 @@ Not proven yet: `HttpPlanner` against a real GPU vLLM endpoint; `RemoteVision` a
 - **Supersampling + box downsample**: Drawing extrusion paths at 8x resolution (`80 px/mm`) with integer widths and averaging 8x8 blocks back to `10 px/mm` so sub-pixel flow changes vary smoothly instead of jumping on `round()`.
 - **Provisional tolerance**: Any threshold derived from synthetic frames or noiseless G-code rasters rather than real camera frames; invalidated immediately by real camera noise or scale/bbox changes.
 - **Repeated-fix guard**: Validator rule `"repeated_fix"` blocking any action that already failed (`worse` or `no_change`) for the same `(job_id, defect_class, region)` within the current print job.
+- **PrinterClient seam**: The `@runtime_checkable` `PrinterClient` `Protocol` in `gbac/printer_client.py` (`state`, `gcode_script`, `resume`, `info`, `objects_list`) shared by `MoonrakerClient` and `SerialPrinterClient`.
+- **SerialPrinterClient / Marlin 2.0.9.7**: USB serial backend (`gbac/serial_transport.py`) over `pyserial` (`CH340`, `250000` baud), using `M85 S0`, `M221 S100`, `G90`, `M221`, `M114` at startup and `M400 -> G4 P500 -> M114` for capture settle (Klipper-only fields like `z_offset_mm` and `print_time` are `None`).
+- **StreamRunner**: Host-side line-by-line G-code streamer (`gbac/stream_runner.py`) used when `resolved_printer == "serial"`; owns layer counting (`;LAYER_CHANGE` / `;LAYER:<n>`), park-and-settle capture windows, and `M105` keepalives during slow vision/planner callbacks.
+- **MoonrakerError kinds**: Typed `kind` strings on `MoonrakerError` (`"unreachable"`, `"auth_error"`, `"http_error"`, `"readback_failed"`) mapped in `Pipeline._classify_moonraker_error` to `printer_unreachable`, `printer_auth_error`, `printer_http_error`, and `readback_failed`.
 
 ---
 
@@ -82,11 +91,11 @@ Without deterministic contracts, a pure-code envelope gate, and an append-only a
 **How it works, in the code**
 1. `gbac/schemas/*.schema.json` and `gbac/contracts.py` (`load_schema`, `validate`, `check`) enforce `Draft202012Validator` checks on vision reports, fix plans, and validation verdicts.
 2. `gbac/envelope.py` (`Envelope.from_dict`, `Envelope.load`, `Envelope.allowed_actions`) loads `configs/envelope.json` without hardcoding limits.
-3. `gbac/capture.py` (`CaptureNode.capture`, `DirectoryFrameSource`, `HttpFrameSource`, `PlaceholderFrameSource`) captures the top frame and reads `PrinterState` via `gbac/moonraker.py` (`MoonrakerClient`, `HttpTransport`) or `gbac/mock_transport.py` (`MockTransport`).
+3. `gbac/capture.py` (`CaptureNode.capture`, `DirectoryFrameSource`, `HttpFrameSource`, `RasterFrameSource`, `NoFrameSource`, `PlaceholderFrameSource`) captures the top frame and reads `PrinterState` through `PrinterClient` (`gbac/printer_client.py`), implemented by `gbac/moonraker.py` (`MoonrakerClient`, `HttpTransport`), `gbac/mock_transport.py` (`MockTransport`), or `gbac/serial_transport.py` (`SerialPrinterClient`). (Previously this step named `MoonrakerClient` directly and listed `PlaceholderFrameSource` before Phase 8 replaced placeholders with `RasterFrameSource`/`NoFrameSource`.)
 4. `gbac/gate.py` (`evaluate`) checks `parse_ok`, `assessable`, `confidence != "low"`, `pending_rollback`, and `fixable_classes` in strict order.
-5. `gbac/validator.py` (`parse_command`, `check_command`, `validate_commands`, `validate_plan`) enforces `RULES` all-or-nothing with zero clamping.
-6. `gbac/executor.py` (`Executor.execute`, `inverse_command`) sends approved commands (or writes `proposed.jsonl` in `dryrun`) and reads back state from Moonraker.
-7. `gbac/supervisor.py` (`decide_after_gate`, `decide_after_validation`, `decide_after_verify`) and `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.inspect`, `Pipeline.run`) drive the cycle and write records to `gbac/audit.py` (`AuditLog`).
+5. `gbac/validator.py` (`parse_command`, `check_command`, `validate_commands`, `validate_plan`) enforces `RULES` all-or-nothing with zero clamping; `ValidatorState.z_offset_total_mm` is `float | None` so backends without Z-offset readback (`SerialPrinterClient`) fail closed on `SET_GCODE_OFFSET` (`z_offset_step`).
+6. `gbac/executor.py` (`Executor.execute`, `inverse_command`) sends approved commands via `PrinterClient` (or writes `proposed.jsonl` in `dryrun`), reads back state, and raises `MoonrakerError(kind="readback_failed", execution_result=result)` if readback fails after send or in `dryrun`. (Previously this line summarized Executor as reading back state from Moonraker without noting `PrinterClient` or `readback_failed`.)
+7. `gbac/supervisor.py` (`decide_after_gate`, `decide_after_validation`, `decide_after_verify`) and `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.preflight`, `Pipeline.inspect`, `Pipeline.run`) drive the cycle and write records to `gbac/audit.py` (`AuditLog`).
 
 **The decision we made and the alternative we rejected**
 We chose to make the validator refuse plans all-or-nothing with no clamping and to drop `action` and `first_layer_issue` rather than keeping prose-level aliases or clamping out-of-range values into bounds. Clamping hides planner mistakes instead of forcing a clean replan or escalation, and keeping schema-incompatible field names creates dead branches that a schema-locked model can never emit.
@@ -592,7 +601,7 @@ In Phase 12B, a high-confidence `under_extrusion` false positive from vision on 
 
 **How it works, in the code**
 1. `gbac/guard.py` (`GuardVerdict`, `compute_zone_measurements`, `MeasurementGuard`, `ScriptedGuard`) reuses `_load_frame_with_meta`, `region_slice`, `_region_roughness`, and `compare_frames` from `gbac/verifier.py`, computes interior dark-gap fraction inside the part bounding box, and returns `allowed=False`, `route="escalate"` with explicit `failed_check` (`guard_threshold_unset`, `frame_unreadable`, `no_reference_frame`, `reference_unreadable`, `threshold_not_met`, `reference_direction_mismatch`).
-2. `gbac/config.py` (`RunConfig.guard_threshold`, `from_env` reading `GUARD_THRESHOLD`) and `.env.example` leave the threshold unset (`None`) by default next to `verify_tolerance`.
+2. `gbac/config.py` (`RunConfig.guard_threshold`, `from_env` reading `GUARD_THRESHOLD`) leaves the threshold unset (`None`) by default when `GUARD_THRESHOLD` is omitted, while `.env.example` now sets provisional `GUARD_THRESHOLD=0.02` next to `VERIFY_TOLERANCE=` (previously `.env.example` left `GUARD_THRESHOLD` unset).
 3. `gbac/audit.py` (`EVENTS`) and `gbac/pipeline.py` (`Pipeline.__init__`, `Pipeline.build`, `Pipeline.inspect`, `Pipeline.summary`) record the first `clean_resume` capture as `reference_capture`, evaluate `self.guard` whenever `decision.next == "planner"` (using `ScriptedGuard` only when `mode == "mock"`), write `guard_passed` / `guard_blocked`, and convert any refusal to `Decision(next="human", reason_code="uncertain_escalate")` without invoking Planner or Executor.
 4. `gbac/api.py` (`get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render the `GUARD REFUSED` callout on the hero and the `PRE-EXECUTION MEASUREMENT GUARD` disagreement table in the decision loop.
 5. `tests/test_guard.py` proves `GUARD_THRESHOLD` defaults to `None` (`guard_threshold_unset`), blocks the Phase 12B false-positive clean frame (`8a0c0a60ca15652f` $\rightarrow$ `0` commands, escalated), still allows and dispatches `M221 S105` on the real defect frame (`284ee420de4e0e7a`), and refuses zero/wrong-direction deltas (`203 passed`).
@@ -616,7 +625,7 @@ Pre-dispatch physical sanity gating, fail-closed unset configuration, and clear 
 ## Phase 15 — Remote `HttpPlanner`, rendered planner prompts, malformed retry, and dual-agent UI provenance
 
 **What we built**
-We wired `PLANNER_BASE_URL`, `PLANNER_MODEL=gemini-3.5-flash-lite`, `PLANNER_API_KEY`, and `PLANNER_MAX_TOKENS=4096` in `.env` and `.env.example`, updated `gbac/planner.py` (`HttpPlanner`, `FixPlan`, `render_planner_prompt`) to log the rendered prompt, `prompt_hash`, `model`, `source="remote"`, and `call_id` into `plan_proposed` and retry malformed JSON/schema replies once with the error attached before escalating, while rejecting out-of-allowlist/multi-action commands immediately client-side. We exposed both agents' source and model names via `gbac/api.py` and rendered `PLANNER: REMOTE (gemini-3.5-flash-lite)` (green `#7fd18c`) side-by-side with `VISION: SCRIPTED (canned)` in `FrameHero.jsx` and `App.jsx`, verified via a live `software_loop` run (`run_phase15_planner_remote`) proposing and dispatching `M221 S105`.
+We wired `PLANNER_BASE_URL`, `PLANNER_MODEL=gemini-3.5-flash-lite`, `PLANNER_API_KEY`, and `PLANNER_MAX_TOKENS=4096` in `.env` and `.env.example` (note `.env.example` keeps `PLANNER_BASE_URL=` empty and `PLANNER_MODEL=qwen4-35b-a3b` with `PLANNER_MAX_TOKENS=4096`), updated `gbac/planner.py` (`HttpPlanner`, `FixPlan`, `render_planner_prompt`) to log the rendered prompt, `prompt_hash`, `model`, `source="remote"`, and `call_id` into `plan_proposed` and retry malformed JSON/schema replies once with the error attached before escalating, while rejecting out-of-allowlist/multi-action commands immediately client-side. We exposed both agents' source and model names via `gbac/api.py` and rendered green `#7fd18c` vs muted grey planner badges in `App.jsx` (`PLANNER: REAL MODEL (<model>)` / `PLANNER: CANNED (...)`) and `FrameHero.jsx` (`PLANNER: REAL (<model>)` / `PLANNER: CANNED (...)`) side-by-side with `VISION: <SOURCE> (<model>)` (previously this section wrote the badge text as `PLANNER: REMOTE (...)`), verified via a live `software_loop` run (`run_phase15_planner_remote`) proposing and dispatching `M221 S105`.
 
 **Why it exists**
 Having only Vision as a real model left `PLANNER_BASE_URL` unset so plans always came from `canned_plan.json`, and `HttpPlanner` previously did not save the rendered `[SYSTEM]/[USER]` prompt onto `plan_proposed` or grant a 1-shot JSON repair retry matching `RemoteVision`. Separating perception (`job={}` pixels only) from planning (`configs/job.example.json` metadata + `allowlist`) and color-distinguishing remote vs scripted planner badges guarantees operators never mistake one-real/one-scripted runs for two live models.
@@ -625,7 +634,7 @@ Having only Vision as a real model left `PLANNER_BASE_URL` unset so plans always
 1. `.env` and `.env.example` configure `PLANNER_BASE_URL`, `PLANNER_MODEL=gemini-3.5-flash-lite`, `PLANNER_API_KEY`, and `PLANNER_MAX_TOKENS=4096`.
 2. `gbac/planner.py` (`render_planner_prompt`, `FixPlan`, `HttpPlanner.plan`, `HttpPlanner._check_reply`) records `source`, `prompt`, `prompt_hash`, and `call_id`; retries malformed/schema replies once (`repair_attempts=1`) with raw output + validation error; and rejects allowlist/multi-command violations (`_AllowlistViolation`) immediately client-side before `Validator`.
 3. `gbac/pipeline.py` (`Pipeline.build`, `Pipeline.summary`) passes `config.planner.retries` and logs `vision_source`, `vision_model`, `planner_source`, and `planner_model` in `run_finished`.
-4. `gbac/api.py` (`_summarize_run`, `get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render `VISION: <SOURCE> (<model>)` alongside `PLANNER: <SOURCE> (<model>)` (green `#7fd18c` when remote, muted grey when scripted).
+4. `gbac/api.py` (`_summarize_run`, `get_run_detail`), `dashboard/src/data/runSource.js`, `dashboard/src/components/FrameHero.jsx`, and `dashboard/src/App.jsx` render `VISION: <SOURCE> (<model>)` alongside `PLANNER: REAL (<model>)` / `PLANNER: REAL MODEL (<model>)` in green (`--verdict-better`, `#7fd18c`) when remote, or `PLANNER: CANNED (...)` in muted grey when scripted (previously described as `PLANNER: <SOURCE> (<model>)`).
 5. `tests/test_planner_remote.py` tests the 1-retry malformed JSON path, twice-malformed escalation, dual-agent `job={}` vs full `job` context boundary, and `PLANNER_MAX_TOKENS=4096` env parsing (`207 passed`).
 
 **The decision we made and the alternative we rejected**
@@ -641,3 +650,49 @@ Dual-agent asymmetric context boundaries (`pixels_only` perception vs `job`-grou
 1. Why does `HttpPlanner` retry malformed JSON (`LLMParseError` / schema violation) once with the error attached, yet reject out-of-allowlist commands (`G28` or two commands) immediately via `_AllowlistViolation`?
 2. How does the dashboard visually distinguish a run with one real agent and one scripted agent (`run_phase15_planner_remote`) from a run with two scripted or two remote agents?
 3. Look at why `test_software_loop.py` failed right after `PLANNER_BASE_URL` was added to `.env`: why wasn't `monkeypatch.delenv("PLANNER_BASE_URL")` enough to keep tests isolated from `.env`?
+
+---
+
+## Phase 16 — `PrinterClient` seam, Marlin USB serial transport, `StreamRunner`, and `MoonrakerError` taxonomy
+
+**What we built**
+We decoupled `CaptureNode`, `Executor`, and `Pipeline` from `MoonrakerClient` behind a shared `PrinterClient` protocol (`gbac/printer_client.py`), implemented `SerialPrinterClient` (`gbac/serial_transport.py`) for Marlin 2.0.9.7 over USB serial (`pyserial==3.5` in `requirements.txt`), built `StreamRunner` (`gbac/stream_runner.py`) to stream G-code files line-by-line with park-and-settle capture windows and `M105` keepalives, added serial/park configuration variables in `gbac/config.py` and `.env.example`, and typed transport/readback failures via `MoonrakerError.kind` across `gbac/moonraker.py`, `gbac/serial_transport.py`, `gbac/executor.py`, and `gbac/pipeline.py` (`259` tests passing after hardening serial filtering, empty-frame vision handling, flow-scaled raster rendering, human stop flags, verifier `after_layer`, honest dashboard telemetry, auto ground truth, clean-checkout tests, and per-backend allowlist/envelope `M206` vs `SET_GCODE_OFFSET` dispatch). A standalone diagnostic script (`tools/probe_printer.py`) was also created outside `gbac/`, while its temporary `probe.txt` transcript was removed from git and added to `.gitignore`.
+
+**Why it exists**
+A college CoreXY printer running Marlin 2.0.9.7 over CH340 USB (`250000` baud, no Klipper/Moonraker, `Cap:EEPROM:0`, `Cap:EMERGENCY_PARSER:0`, no ABL, no Klipper `PAUSE`/`RESUME` or `SET_GCODE_OFFSET`) cannot expose HTTP status queries or hold an active print file in firmware pause. Driving the G-code stream from the host and wrapping Marlin serial behind the same `PrinterClient` contract lets `CaptureNode`, `Gate`, `MeasurementGuard`, `Planner`, `Validator`, `Executor`, and `DifferenceVerifier` run unchanged across Moonraker and Marlin without breaking `mock` or `software_loop`.
+
+**How it works, in the code**
+1. **The `PrinterClient` seam (`gbac/printer_client.py`)**: Defines a `@runtime_checkable` `Protocol` with five methods—`state() -> PrinterState`, `gcode_script(script: str) -> str`, `resume() -> str`, `info() -> dict[str, Any]`, and `objects_list() -> dict[str, Any]`. Both `MoonrakerClient` and `SerialPrinterClient` satisfy `PrinterClient`, and `CaptureNode`, `Executor`, and `Pipeline.__init__` accept `PrinterClient`. In `Pipeline.build`, `config.resolved_printer` selects `MoonrakerClient(MockTransport())` (`"mock"`), `SerialPrinterClient(...)` (`"serial"`, requiring `serial_port`), or `MoonrakerClient(HttpTransport(...))` (`"moonraker"`). `Pipeline.preflight()` skips `mock`/`software_loop`, calls `assert_ready()` + `assert_objects()` when the client exposes them (Moonraker), and otherwise calls `open()` + `keepalive()` (or `info()`).
+2. **The serial transport and its open sequence (`gbac/serial_transport.py`)**: `SerialPrinterClient` implements `PrinterClient` plus `open()`, `close()`, `drain()`, `park_and_settle()`, and `keepalive()` under a reentrant `RLock`.
+   - `_create_port()` returns `_injected_port` (calling `.open()` if needed), calls `_serial_factory(...)` if supplied, or lazily imports `serial` (`pyserial`) and opens `serial.Serial(port=self.port, baudrate=self.baudrate, timeout=min(0.25, self.line_timeout_s), write_timeout=self.timeout_s)`, raising `MoonrakerError(..., kind="unreachable")` with the import/pyserial error text on failure.
+   - `open()` opens the port, drains any boot banner for `boot_drain_s` (default `0.0`), and runs the exact startup sequence: `M85 S0` (sent only on `open()`, disabling Marlin's inactivity timeout because `Cap:EEPROM:0`), `M221 S100`, `G90` (establishing absolute mode before any position read), `M221` readback (parsed via `parse_m221`, verifying `abs(flow_pct - 100.0) <= 0.5`, else raising `MoonrakerError(..., kind="readback_failed")`), and `M114` (parsed via `parse_m114`).
+   - `_send_line()` records a 256-entry command history for `Resend: <n>` replay (up to `max_resends=3`), extends the deadline on `busy:`, raises `MoonrakerError(..., kind="http_error")` on `Error:` or any line starting with `echo:Unknown command` (case-insensitive), and raises `kind="unreachable"` on read/write errors or timeouts.
+   - `state()` queries `M114` (ignoring `Count A:...B:... Z:...` step counters), `M105` (`T:`/`B:`), and `M221` (`Flow:`), returning `None` for Klipper-only fields (`current_layer`, `total_layer`, `print_duration`, `filament_used`, `print_time`, `homed_axes`, `z_offset_mm`, `fan_speed`, `idle_state`, `idle_timeout`, `sd_active`, `sd_progress`). `gcode_script()` streams non-comment commands line-by-line (tracking `M220 S...` into `_speed_factor`) without counting layers. `park_and_settle()` sends optional `G90` + `G1 X.. Y.. Z.. F3000`, `M400` (recording `_last_m400_done_at`), `G4 P500`, and `M114`.
+3. **The stream runner and capture window (`gbac/stream_runner.py`)**: When `config.resolved_printer == "serial"`, `Pipeline.run()` delegates to `Pipeline._run_serial()`, which builds `StreamRunner(client, config)` and passes `_on_capture_window(layer)` as `capture_callback`.
+   - `StreamRunner.stream(path, capture_callback=..., max_layer=...)` owns layer counting exclusively via `_is_layer_marker` (`;LAYER_CHANGE` and `;LAYER:<n>`), using `saw_gcode_in_layer` so adjacent markers before any non-comment G-code line coalesce into a single layer increment and capture trigger.
+   - For each new layer, `self.client.gcode_script(line)` sends the line, and if `_should_capture(layer)` passes (`layer >= first_capture_layer`, not suppressed by `fix_delay_layers`, and `layer % inspect_every_layers == 0`), `_run_capture_window()` calls `park_and_settle()` (or `state()`), captures `last_m400_done_at`, runs `capture_callback` on a background thread while sending `keepalive()` (`M105`) every `keepalive_interval_s` (`20.0s` default), records `CaptureRecord(settle_ms_actual, keepalive_fired, ...)`, and calls `notify_correction_dispatched(layer)` when a fix was sent. On `MoonrakerError`, `stream()` drains unread serial lines via `client.drain()`, attaches `StreamAbort` to `self.abort_record` and `exc.execution_result`, and re-raises.
+4. **The new environment variables (`gbac/config.py`, `.env.example`)**: `from_env()` and `RunConfig` now parse:
+   - `GBAC_PRINTER` (`moonraker`, `serial`, or `mock`; empty `None` resolves via `RunConfig.resolved_printer` to `"mock"` for `mock`/`software_loop` else `"moonraker"`)
+   - `GBAC_SERIAL_PORT` (`RunConfig.serial_port`, required by `Pipeline.build` when `resolved_printer == "serial"`)
+   - `GBAC_SERIAL_BAUD` (`RunConfig.serial_baud`, default `250000`, must be positive)
+   - `GBAC_FIRST_CAPTURE_LAYER` (`RunConfig.first_capture_layer`, default `3`, must be `>= 1`)
+   - `GBAC_PARK_X`, `GBAC_PARK_Y`, `GBAC_PARK_Z` (`RunConfig.park_x/y/z`, exposed as `RunConfig.park_coords` when all three are set)
+5. **The `MoonrakerError` kinds (`gbac/moonraker.py`, `gbac/serial_transport.py`, `gbac/executor.py`, `gbac/pipeline.py`)**: `MoonrakerError` carries `status_code`, `kind`, and `execution_result`, mapped by `Pipeline._classify_moonraker_error()` into supervisor escalation reasons (`_flag_transport_failure` -> `human_flagged`):
+   - `"unreachable"` -> `"printer_unreachable"` (`requests.RequestException` in `HttpTransport`; missing `pyserial`, `serial.Serial` open failure, read/write error, or line/keepalive timeout in `SerialPrinterClient`)
+   - `"auth_error"` -> `"printer_auth_error"` (HTTP `401`/`403` in `HttpTransport._unwrap`)
+   - `"http_error"` -> `"printer_http_error"` (HTTP `>= 400`, invalid JSON, JSON-RPC error, `assert_ready`/`assert_objects` failures in `MoonrakerClient`; `Error:`, `echo:Unknown command`, `Resend` exhaustion/missing history, unexpected reply after `Resend`, or malformed readback before first command in `SerialPrinterClient`)
+   - `"readback_failed"` -> `"readback_failed"` (`Executor.execute` post-send or `dryrun` `state()` failure attaching partial `execution_result`; `SerialPrinterClient.open()` `M221` mismatch or malformed `M221` readback; `SerialPrinterClient.state()` malformed readback after `_has_sent_command`)
+
+**The decision we made and the alternative we rejected**
+We put host-side streaming (`StreamRunner`) and `SerialPrinterClient` behind the narrow `PrinterClient` protocol (`gbac/printer_client.py`) and counted layers exclusively in `StreamRunner` rather than embedding Moonraker-specific pause/resume polling into `SerialPrinterClient` or counting `;LAYER_CHANGE`/`;LAYER:<n>` inside `gcode_script()`. Keeping layer counting out of `gcode_script()` prevents double-counting when `StreamRunner` drives the print line-by-line, coalesces files emitting both marker styles on one layer, and leaves `mock`, `software_loop`, and `MoonrakerClient` behavior unchanged.
+
+**What went wrong and what it taught**
+Reviewing the initial serial implementation caught five concrete bugs fixed before commit `a0e893b`: (1) `_create_port()` had `import serial` / `serial.Serial(...)` accidentally indented inside `if self._serial_factory is not None:` after `return`, returning `None` on real ports; (2) `open()` did not send `G90` before `M221`/`M114` readbacks; (3) counting markers in both `gcode_script()` and `StreamRunner` (and separately on `;LAYER_CHANGE` + `;LAYER:n`) could double-count layers; (4) `_send_line()` ignored `echo:Unknown command` replies because it only checked `"Error:"`; and (5) a raw hardware transcript (`probe.txt`) needed removal from git and `.gitignore` protection. Meanwhile, `gbac/api.py::_runtime_provenance()` and `dashboard/src/App.jsx` still only map `runtime.transport` / the header Transport banner between `"mock"` and `"http"` (though `_summarize_run()` and `Pipeline.summary()` record `"serial"`).
+
+**The skill**
+Protocol-seam abstraction across heterogeneous firmware transports, host-side real-time streaming with typed fault boundaries, and fail-closed readback verification.
+
+**Three questions to answer**
+1. Why did `SerialPrinterClient.open()` need `M85 S0` and `G90` before `M221`/`M114` readbacks, and why must `M85 S0` never be sent again later in the session?
+2. Why does `ValidatorState.z_offset_total_mm` accept `None`, and how does that interact with `SerialPrinterClient.state()` when a planner proposes `SET_GCODE_OFFSET`?
+3. Explain the difference between `kind="http_error"`, `kind="unreachable"`, and `kind="readback_failed"` on `MoonrakerError`, and why `Executor.execute` attaches `execution_result` when `readback_failed` is raised after a send.

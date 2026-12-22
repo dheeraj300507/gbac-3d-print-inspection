@@ -36,13 +36,17 @@ from .contracts import ContractError
 from .envelope import Envelope
 from .executor import Executor, ExecutionResult, inverse_command
 from .gate import GateVerdict, evaluate
+from .ground_truth import generate_ground_truth_for_run
 from .guard import MeasurementGuard, ScriptedGuard
 from .history import RepairHistoryStore
 from .info import build_context
 from .llm import LLMError
-from .moonraker import HttpTransport, MoonrakerClient, PrinterState
+from .moonraker import HttpTransport, MoonrakerClient, MoonrakerError, PrinterState
 from .mock_transport import MockTransport
 from .planner import CannedPlanner, FixPlan, HttpPlanner
+from .printer_client import PrinterClient
+from .print_job import PrintJob
+from .serial_transport import SerialPrinterClient
 from .supervisor import (
     Decision,
     HumanFlag,
@@ -68,7 +72,28 @@ _HUMAN_REASON = {
     "fix_failed_rollback": "fix_failed_twice",
     "plan_rejected_escalate": "envelope_refusal",
     "safety_flag": "fix_failed_twice",
+    "printer_unreachable": "uncertain",
+    "printer_auth_error": "uncertain",
+    "printer_http_error": "uncertain",
+    "readback_failed": "fix_failed_twice",
 }
+
+
+def _classify_moonraker_error(
+    exc: MoonrakerError, *, readback: bool = False
+) -> str:
+    kind = getattr(exc, "kind", None)
+    if readback or kind == "readback_failed":
+        return "readback_failed"
+    status_code = getattr(exc, "status_code", None)
+    if kind == "auth_error" or status_code in (401, 403):
+        return "printer_auth_error"
+    msg = str(exc)
+    if "returned 401" in msg or "returned 403" in msg:
+        return "printer_auth_error"
+    if kind == "unreachable":
+        return "printer_unreachable"
+    return "printer_http_error"
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +108,7 @@ class Pipeline:
         self,
         config: RunConfig,
         *,
-        client: MoonrakerClient,
+        client: PrinterClient,
         capture: CaptureNode,
         vision: Any,
         planner: Any,
@@ -93,6 +118,7 @@ class Pipeline:
         run_id: str,
         history: RepairHistoryStore | None = None,
         guard: Any = None,
+        print_job: PrintJob | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -108,6 +134,7 @@ class Pipeline:
         self.audit = audit
         self.envelope = envelope
         self.run_id = run_id
+        self.print_job = print_job
         self.history = history or RepairHistoryStore(
             config.history_path or (Path(config.runs_dir) / "repair_history.db")
         )
@@ -135,6 +162,51 @@ class Pipeline:
             },
         }
         self._resumed_layers: set[int] = set()
+        self._flagged_transport_errors: set[int] = set()
+
+    def preflight(self) -> None:
+        """Run printer preflight checks and emit human_flagged on transport failure."""
+        if self.config.mode in ("mock", "software_loop"):
+            return
+        try:
+            if hasattr(self.client, "assert_ready") and hasattr(
+                self.client, "assert_objects"
+            ):
+                self.client.assert_ready()
+                self.client.assert_objects()
+            else:
+                if hasattr(self.client, "open"):
+                    self.client.open()
+                if hasattr(self.client, "keepalive"):
+                    self.client.keepalive()
+                else:
+                    self.client.info()
+        except MoonrakerError as exc:
+            self._flag_transport_failure(exc, layer=0, stage="capture")
+            raise
+
+    def _flag_transport_failure(
+        self,
+        exc: MoonrakerError,
+        *,
+        layer: int,
+        stage: str,
+        readback: bool = False,
+    ) -> None:
+        del stage
+        exc_id = id(exc)
+        if exc_id in self._flagged_transport_errors:
+            return
+        self._flagged_transport_errors.add(exc_id)
+        reason_code = _classify_moonraker_error(exc, readback=readback)
+        self.state["safety_flags"].append(f"{reason_code}_at_layer_{layer}")
+        decision = Decision(
+            next="human",
+            reason_code=reason_code,
+            reason=f"printer transport failed ({reason_code}): {exc}",
+        )
+        self._record_decision(decision, layer)
+        self._flag_human(layer, decision, self.state["vision"].get(layer), None)
 
     # -- wiring -------------------------------------------------------------
 
@@ -145,8 +217,28 @@ class Pipeline:
             raise ConfigError(
                 "software_loop mode requires explicit software_loop=True (--software-loop)"
             )
-        if config.mode in ("mock", "software_loop"):
+        printer_backend = config.resolved_printer
+        client: PrinterClient
+        print_job: PrintJob | None = None
+        if printer_backend == "mock":
             client = MoonrakerClient(MockTransport())
+        elif printer_backend == "serial":
+            if not config.serial_port:
+                raise ConfigError(
+                    "serial printer backend requires GBAC_SERIAL_PORT (serial_port)"
+                )
+            client = SerialPrinterClient(
+                port=config.serial_port,
+                baudrate=config.serial_baud,
+                timeout_s=config.endpoint.timeout_s,
+                boot_drain_s=config.serial_boot_drain_s,
+                park_x=config.park_x,
+                park_y=config.park_y,
+                park_z=config.park_z,
+                park_retract_mm=config.park_retract_mm,
+                park_standby_c=config.park_standby_c,
+            )
+            print_job = PrintJob(client, config)
         else:
             client = MoonrakerClient(
                 HttpTransport(config.endpoint.url, config.endpoint.timeout_s)
@@ -154,7 +246,7 @@ class Pipeline:
         if config.camera.top_url:
             frame_source: Any = HttpFrameSource(config.camera.top_url)
         elif config.gcode_path is not None:
-            raster = RasterFrameSource(config.gcode_path)
+            raster = RasterFrameSource(config.gcode_path, client=client)
             frame_source = raster if raster.has_path_data else NoFrameSource()
         elif any(Path(config.frames_dir).glob("*.png")) or any(
             Path(config.frames_dir).glob("*.jpg")
@@ -176,7 +268,14 @@ class Pipeline:
         fixtures = Path(__file__).resolve().parents[1] / "fixtures"
         if config.mode == "mock":
             vision: Any = ScriptedVision(fixtures / "canned_vision.json")
-            planner: Any = CannedPlanner(fixtures / "canned_plan.json")
+            planner: Any = CannedPlanner(
+                fixtures / "canned_plan.json", source="canned"
+            )
+            logger.warning(
+                "MOCK MODE: planner is CANNED (CannedPlanner reading %s) and "
+                "vision is scripted; NOT real models (source='canned').",
+                fixtures / "canned_plan.json",
+            )
         else:
             vision_url = config.vision.base_url or config.llm_base_url
             vision_model = config.vision.model or config.vision_model
@@ -206,13 +305,29 @@ class Pipeline:
                         retries=config.planner.retries,
                     )
                 )
+            elif config.mode in ("dryrun", "live"):
+                raise ConfigError(
+                    f"{config.mode} mode requires PLANNER_BASE_URL (or LLM_BASE_URL); "
+                    "refusing to fall back to CannedPlanner"
+                )
             else:
                 planner = CannedPlanner(fixtures / "canned_plan.json")
+                logger.warning(
+                    "SOFTWARE LOOP: PLANNER_BASE_URL is unset, using CannedPlanner (%s).",
+                    fixtures / "canned_plan.json",
+                )
         if config.is_provisional_tolerance:
             logger.warning(
                 "VERIFY_TOLERANCE is using the provisional 3-step mapping; "
                 "re-calibrate before trusting real camera frames with noise or "
                 "after changing SUPERSAMPLE_FACTOR, px_per_mm, or bbox rules."
+            )
+        if config.is_provisional_guard_threshold:
+            logger.warning(
+                "GUARD_THRESHOLD=%s is provisional: tested on renders only, not "
+                "camera frames, and the rasterizer draws at 10 px/mm, so it "
+                "says nothing at all about a real camera.",
+                config.guard_threshold,
             )
         verifier: Any = (
             ScriptedVerifier("better")
@@ -224,7 +339,7 @@ class Pipeline:
             if config.mode == "mock"
             else MeasurementGuard(threshold=config.guard_threshold)
         )
-        envelope = Envelope.load(config.envelope_path)
+        envelope = Envelope.load(config.envelope_path, backend=printer_backend)
         audit = AuditLog(
             Path(config.runs_dir) / run_id / "audit.jsonl", run_id, config.mode
         )
@@ -243,11 +358,24 @@ class Pipeline:
             envelope=envelope,
             run_id=run_id,
             history=history,
+            print_job=print_job,
         )
 
     # -- one cycle ----------------------------------------------------------
 
     def inspect(self, layer: int) -> dict[str, Any]:
+        try:
+            return self._inspect_impl(layer)
+        except MoonrakerError as exc:
+            self._flag_transport_failure(
+                exc,
+                layer=layer,
+                stage="supervisor",
+                readback=getattr(exc, "kind", None) == "readback_failed",
+            )
+            raise
+
+    def _inspect_impl(self, layer: int) -> dict[str, Any]:
         bundle = self._capture(layer, attempt=1)
         vision = self._analyse_vision(bundle, layer)
         self._record_vision(vision)
@@ -337,6 +465,8 @@ class Pipeline:
         return {"layer": layer, "gate": gate.to_dict()}
 
     def run(self, max_layer: int | None = None) -> dict[str, Any]:
+        if self.config.resolved_printer == "serial":
+            return self._run_serial(max_layer=max_layer)
         total = self.config.job.total_layers
         last = max_layer if max_layer is not None else total
         layer = self.config.inspect_every_layers
@@ -345,6 +475,63 @@ class Pipeline:
             layer += self.config.inspect_every_layers
         summary = self.summary()
         self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        self._maybe_generate_ground_truth()
+        return summary
+
+    def _maybe_generate_ground_truth(self) -> None:
+        if self.config.gcode_path is None:
+            return
+        gcode_path = Path(self.config.gcode_path)
+        if not gcode_path.is_file() or not self.audit.path.is_file():
+            return
+        try:
+            generate_ground_truth_for_run(self.audit.path.parent, gcode_path)
+        except ValueError as exc:
+            logger.debug("Skipping ground_truth.json generation: %s", exc)
+
+    def _run_serial(self, *, max_layer: int | None = None) -> dict[str, Any]:
+        if self.config.gcode_path is None:
+            raise ConfigError("serial backend requires GCODE_FILE (config.gcode_path)")
+        runner = self.print_job or PrintJob(self.client, self.config)
+
+        def _on_capture_window(layer: int) -> dict[str, Any]:
+            before_execs = len(self.state["executions"])
+            inspect_result = self.inspect(layer)
+            new_execs = self.state["executions"][before_execs:]
+            dispatched = any(
+                not getattr(ex, "withheld", True) and getattr(ex, "all_ok", False)
+                for ex in new_execs
+            )
+            latest_decision = (
+                self.state["decisions"][-1] if self.state["decisions"] else None
+            )
+            decision_is_human = (
+                latest_decision is not None and latest_decision.next == "human"
+            )
+            has_safety_or_rollback = bool(self.state["safety_flags"]) or (
+                self.state["pending_rollback"] is not None
+            )
+            return {
+                "inspect": inspect_result,
+                "correction_dispatched": dispatched,
+                "decision": (
+                    latest_decision.to_dict() if latest_decision is not None else None
+                ),
+                "safety_flags": list(self.state["safety_flags"]),
+                "pending_rollback": self.state["pending_rollback"] is not None,
+                "stop_streaming": decision_is_human and has_safety_or_rollback,
+            }
+
+        stream_result = runner.run(
+            self.config.gcode_path,
+            inspect_callback=_on_capture_window,
+            max_layer=max_layer,
+        )
+        self.state["stream"] = stream_result.to_dict()
+        summary = self.summary()
+        summary["stream"] = stream_result.to_dict()
+        self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+        self._maybe_generate_ground_truth()
         return summary
 
     # -- planning -----------------------------------------------------------
@@ -426,8 +613,28 @@ class Pipeline:
             self._flag_human(layer, decision, self.state["vision"].get(layer), None)
             return
 
-        before = self.client.state()
-        result = self.executor.execute(verdict, layer)
+        try:
+            before = self.client.state()
+            result = self.executor.execute(verdict, layer)
+        except MoonrakerError as exc:
+            partial = getattr(exc, "execution_result", None)
+            if partial is not None:
+                self.state["executions"].append(partial)
+                for event in partial.audit_events:
+                    self.audit.write(
+                        stage="executor",
+                        event=event["event"],
+                        payload=event,
+                        layer=layer,
+                        inputs_ref=verdict.plan_id,
+                    )
+            self._flag_transport_failure(
+                exc,
+                layer=layer,
+                stage="executor",
+                readback=getattr(exc, "kind", None) == "readback_failed",
+            )
+            raise
         self.state["executions"].append(result)
         for event in result.audit_events:
             self.audit.write(
@@ -512,6 +719,7 @@ class Pipeline:
             defect_class=fix["defect_class"],
             region=fix["region"],
             tolerance=self.config.verify_tolerance,
+            after_layer=layer,
         )
         self.state["verifies"].append(verdict)
         self.history.record_attempt(
@@ -624,7 +832,13 @@ class Pipeline:
             "gcode_move": {
                 "extrude_factor": snapshot.get("extrude_factor", 1.0),
                 "speed_factor": snapshot.get("speed_factor", 1.0),
-                "homing_origin": [0.0, 0.0, snapshot.get("z_offset_mm", 0.0)],
+                "homing_origin": [
+                    0.0,
+                    0.0,
+                    snapshot["z_offset_mm"]
+                    if snapshot.get("z_offset_mm") is not None
+                    else 0.0,
+                ],
             },
             "extruder": {
                 "temperature": snapshot.get("hotend_temperature", 0.0),
@@ -645,6 +859,10 @@ class Pipeline:
             return
         model_name = getattr(node, "model", None)
         for exchange in client.pop_exchanges():
+            if not exchange.get("call_id"):
+                cid = exchange.get("response_id") or f"call_{secrets.token_hex(8)}"
+                exchange["response_id"] = cid
+                exchange["call_id"] = cid
             self.audit.write(
                 stage=stage,
                 event="llm_exchange",
@@ -652,6 +870,19 @@ class Pipeline:
                 layer=layer,
                 model=model_name,
             )
+
+    def _extract_last_call_id(self, node: Any) -> str | None:
+        client = getattr(node, "client", None)
+        exchanges = getattr(client, "exchanges", None)
+        if isinstance(exchanges, list) and exchanges:
+            last_ex = exchanges[-1]
+            if isinstance(last_ex, dict):
+                raw_id = last_ex.get("call_id") or last_ex.get("response_id")
+                if raw_id:
+                    return str(raw_id)
+        if getattr(node, "source", None) == "remote":
+            return f"call_{secrets.token_hex(8)}"
+        return None
 
     def _analyse_vision(self, bundle: CaptureBundle, layer: int) -> VisionResult:
         try:
@@ -670,12 +901,17 @@ class Pipeline:
                 source=getattr(self.vision, "source", "remote"),
                 status="vision_failed",
                 error=f"{type(exc).__name__}: {exc}",
+                call_id=self._extract_last_call_id(self.vision),
             )
         finally:
             self._record_llm_exchanges(self.vision, stage="vision", layer=layer)
 
     def _capture(self, layer: int, attempt: int) -> CaptureBundle:
-        bundle = self.capture.capture(layer, attempt)
+        try:
+            bundle = self.capture.capture(layer, attempt)
+        except MoonrakerError as exc:
+            self._flag_transport_failure(exc, layer=layer, stage="capture")
+            raise
         self.state["captures"][layer] = bundle
         self.audit.write(
             stage="capture",
@@ -731,12 +967,24 @@ class Pipeline:
             top = bundle.images.get("top", {})
             if top.get("path"):
                 images = (str(top["path"]),)
+        try:
+            printer_state = self.client.state().to_dict()
+        except MoonrakerError as state_exc:
+            latest = bundle
+            if latest is None and self.state["captures"]:
+                latest = self.state["captures"][max(self.state["captures"])]
+            printer_state = (
+                dict(latest.state)
+                if latest is not None and latest.state
+                else {"error": str(state_exc)}
+            )
         flag = HumanFlag(
             layer=layer,
             images=images,
             vision_observation=vision.summary if vision else "",
             reason=_HUMAN_REASON.get(decision.reason_code, "uncertain"),
-            printer_state=self.client.state().to_dict(),
+            reason_code=decision.reason_code,
+            printer_state=printer_state,
         )
         self.state["human_flags"].append(flag)
         self.audit.write(
@@ -751,24 +999,61 @@ class Pipeline:
             bundle.images.get("top", {}).get("status") == "present"
             for bundle in self.state["captures"].values()
         )
+        planner_url_set = bool(
+            self.config.planner.base_url or self.config.llm_base_url
+        )
+        run_source = (
+            "canned"
+            if self.config.mode == "mock"
+            else (
+                "remote"
+                if (
+                    getattr(self.vision, "source", None) == "remote"
+                    and getattr(self.planner, "source", None) == "remote"
+                )
+                else self.config.mode
+            )
+        )
         return {
             "run_id": self.run_id,
             "mode": self.config.mode,
+            "run_source": run_source,
             "software_loop": self.config.mode == "software_loop" and bool(self.config.software_loop),
             "no_printer": self.config.mode in ("mock", "software_loop"),
-            "transport": "mock" if self.config.mode in ("mock", "software_loop") else "http",
+            "transport": (
+                "serial"
+                if self.config.resolved_printer == "serial"
+                else (
+                    "mock"
+                    if self.config.mode in ("mock", "software_loop")
+                    else "http"
+                )
+            ),
             "vision_source": getattr(self.vision, "source", None),
             "vision_model": getattr(self.vision, "model", None),
             "planner_source": getattr(
                 self.planner,
                 "source",
-                "scripted" if isinstance(self.planner, CannedPlanner) else None,
+                (
+                    ("canned" if self.config.mode == "mock" else "scripted")
+                    if isinstance(self.planner, CannedPlanner)
+                    else None
+                ),
             ),
             "planner_model": getattr(
                 self.planner,
                 "model",
                 "canned" if isinstance(self.planner, CannedPlanner) else None,
             ),
+            "planner_url_configured": planner_url_set,
+            "guard_threshold": self.config.guard_threshold,
+            "guard_source": (
+                "scripted_mock_guard"
+                if isinstance(self.guard, ScriptedGuard)
+                else "measurement_guard"
+            ),
+            "envelope_version": self.envelope.version,
+            "verifier_tolerance_provisional": self.config.is_provisional_tolerance,
             "frames_recorded": frames_recorded,
             "layers_inspected": sorted(self.state["captures"]),
             "plans_proposed": len(self.state["validations"]),
@@ -777,7 +1062,9 @@ class Pipeline:
             "guard_blocks": sum(
                 1 for g in self.state["guards"].values() if not g.allowed
             ),
-            "commands_sent": sum(len(e.sent) for e in self.state["executions"]),
+            "commands_sent": sum(
+                1 for e in self.state["executions"] for item in e.sent if item.get("ok")
+            ),
             "verifies": [v.verdict for v in self.state["verifies"]],
             "human_flags": len(self.state["human_flags"]),
             "safety_flags": list(self.state["safety_flags"]),

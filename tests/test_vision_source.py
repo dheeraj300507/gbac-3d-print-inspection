@@ -130,6 +130,7 @@ def test_scripted_and_no_vision_implement_protocol(tmp_path: Path) -> None:
         vision=ModelConfig(base_url=None, model=""),
         vision_model="",
         llm_base_url=None,
+        planner=ModelConfig(base_url="http://127.0.0.1:9", model="stub"),
     )
     built = Pipeline.build(cfg, run_id="run_novision")
     assert isinstance(built.vision, NoVision)
@@ -328,3 +329,24 @@ def test_completions_url_supports_openai_and_google_ai_studio_bases() -> None:
         _completions_url("http://127.0.0.1:11434")
         == "http://127.0.0.1:11434/v1/chat/completions"
     )
+
+
+def test_remote_vision_empty_frame_skips_model_and_escalates() -> None:
+    from gbac.gate import evaluate
+
+    srv = FakeVisionServer()
+    srv.handler = lambda body, s: (200, _reply(json.dumps(VALID_REPORT)))
+    try:
+        vision = RemoteVision(LLMClient(srv.base_url, "m", timeout_s=5.0), "m")
+        res = vision.inspect(b"", {"layer": 25})
+        assert srv.requests == []
+        assert res.parse_ok is False
+        assert res.failure_reason == "vision_no_frame"
+        assert res.primary_class is None
+        assert res.report == {}
+
+        verdict = evaluate(res, envelope=Envelope.load(ROOT / "configs" / "envelope.json"))
+        assert verdict.route == "escalate"
+        assert verdict.reason == "vision_no_frame"
+    finally:
+        srv.close()

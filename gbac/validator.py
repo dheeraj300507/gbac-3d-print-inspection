@@ -27,9 +27,20 @@ from typing import TYPE_CHECKING, Any, Sequence
 from .envelope import (
     FAMILY_FLOW,
     FAMILY_HOTEND,
+    FAMILY_MARLIN_Z_OFFSET,
     FAMILY_SPEED,
     FAMILY_Z_OFFSET,
     Envelope,
+)
+
+SUPPORTED_FAMILIES = frozenset(
+    {
+        FAMILY_FLOW,
+        FAMILY_SPEED,
+        FAMILY_HOTEND,
+        FAMILY_Z_OFFSET,
+        FAMILY_MARLIN_Z_OFFSET,
+    }
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -70,7 +81,7 @@ class ValidatorState:
     """The live values the envelope is measured against."""
 
     hotend_target_c: float
-    z_offset_total_mm: float
+    z_offset_total_mm: float | None
     extrude_factor: float = 1.0
     speed_factor: float = 1.0
 
@@ -217,6 +228,15 @@ def check_command(
     if error is not None:
         return _fail(index, raw_text, family or None, "parse", error)
 
+    if family not in SUPPORTED_FAMILIES:
+        return _fail(
+            index,
+            raw_text,
+            family or None,
+            "allowlist",
+            f"{family or raw_text} has no validator handler",
+        )
+
     extra = set(params) - _allowed_params(family)
     if extra:
         return _fail(
@@ -325,75 +345,107 @@ def check_command(
             value,
         )
 
-    # SET_GCODE_OFFSET
-    if "MOVE" in params and params["MOVE"] not in (0.0, 1.0):
-        return _fail(
-            index,
-            raw_text,
-            family,
-            "z_offset_move",
-            f"MOVE must be 0 or 1, got {params['MOVE']:g}",
-            params["MOVE"],
-        )
-    has_absolute = "Z" in params
-    has_relative = "Z_ADJUST" in params
-    if has_absolute == has_relative:
-        return _fail(
-            index,
-            raw_text,
-            family,
-            "z_offset_syntax",
-            "SET_GCODE_OFFSET needs exactly one of Z=<absolute> or "
-            "Z_ADJUST=<relative>",
-        )
-    current_total = state.z_offset_total_mm
-    if has_absolute:
-        new_total = params["Z"]
-        step = new_total - current_total
-        parsed = params["Z"]
-    else:
-        step = params["Z_ADJUST"]
-        new_total = current_total + step
-        parsed = step
-    if abs(step) > envelope.z_per_step_mm + EPS:
-        return _fail(
+    if family in (FAMILY_Z_OFFSET, FAMILY_MARLIN_Z_OFFSET):
+        if family == FAMILY_MARLIN_Z_OFFSET:
+            has_absolute = "Z" in params
+            has_relative = False
+            if not has_absolute:
+                return _fail(
+                    index,
+                    raw_text,
+                    family,
+                    "z_offset_syntax",
+                    "M206 needs Z=<absolute>",
+                )
+        else:
+            if "MOVE" in params and params["MOVE"] not in (0.0, 1.0):
+                return _fail(
+                    index,
+                    raw_text,
+                    family,
+                    "z_offset_move",
+                    f"MOVE must be 0 or 1, got {params['MOVE']:g}",
+                    params["MOVE"],
+                )
+            has_absolute = "Z" in params
+            has_relative = "Z_ADJUST" in params
+            if has_absolute == has_relative:
+                return _fail(
+                    index,
+                    raw_text,
+                    family,
+                    "z_offset_syntax",
+                    "SET_GCODE_OFFSET needs exactly one of Z=<absolute> or "
+                    "Z_ADJUST=<relative>",
+                )
+        current_total = state.z_offset_total_mm
+        if current_total is None:
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "z_offset_step",
+                "current Z offset is unknown on this printer backend",
+            )
+        if has_absolute:
+            new_total = params["Z"]
+            step = new_total - current_total
+            parsed = params["Z"]
+        else:
+            step = params["Z_ADJUST"]
+            new_total = current_total + step
+            parsed = step
+        if abs(step) > envelope.z_per_step_mm + EPS:
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "z_offset_step",
+                f"Z offset moves {step:+g} mm in one step, limit "
+                f"{envelope.z_per_step_mm:g} mm",
+                parsed,
+                new_total,
+            )
+        if abs(new_total) > envelope.z_total_mm + EPS:
+            return _fail(
+                index,
+                raw_text,
+                family,
+                "z_offset_total",
+                f"Z offset would reach {new_total:+g} mm from print start, limit "
+                f"{envelope.z_total_mm:g} mm",
+                parsed,
+                new_total,
+            )
+        return _ok(
             index,
             raw_text,
             family,
             "z_offset_step",
-            f"Z offset moves {step:+g} mm in one step, limit "
-            f"{envelope.z_per_step_mm:g} mm",
+            f"Z offset moves {step:+g} mm to {new_total:+g} mm from print start, "
+            f"inside {envelope.z_per_step_mm:g} mm per step and "
+            f"{envelope.z_total_mm:g} mm total",
             parsed,
             new_total,
         )
-    if abs(new_total) > envelope.z_total_mm + EPS:
-        return _fail(
-            index,
-            raw_text,
-            family,
-            "z_offset_total",
-            f"Z offset would reach {new_total:+g} mm from print start, limit "
-            f"{envelope.z_total_mm:g} mm",
-            parsed,
-            new_total,
-        )
-    return _ok(
+
+    return _fail(
         index,
         raw_text,
-        family,
-        "z_offset_step",
-        f"Z offset moves {step:+g} mm to {new_total:+g} mm from print start, "
-        f"inside {envelope.z_per_step_mm:g} mm per step and "
-        f"{envelope.z_total_mm:g} mm total",
-        parsed,
-        new_total,
+        family or None,
+        "allowlist",
+        f"{family or raw_text} has no validator handler",
     )
 
 
 def _allowed_params(family: str) -> set[str]:
     if family == FAMILY_Z_OFFSET:
         return {"Z", "Z_ADJUST", "MOVE"}
-    return {"S"}
+    if family == FAMILY_MARLIN_Z_OFFSET:
+        return {"Z"}
+    if family in (FAMILY_FLOW, FAMILY_SPEED, FAMILY_HOTEND):
+        return {"S"}
+    return set()
 
 
 def normalize_command(
