@@ -8,14 +8,16 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from .audit import AuditLog
 from .config import ConfigError, RunConfig
 from .envelope import FAMILY_Z_OFFSET
 from .moonraker import MoonrakerError
 from .printer_client import PrinterClient
+from .safety import safe_heaters_off
 
 _LAYER_CHANGE_RE = re.compile(r"^;\s*LAYER_CHANGE\b", re.IGNORECASE)
 _CURA_LAYER_RE = re.compile(r"^;\s*LAYER:(\d+)\b", re.IGNORECASE)
@@ -111,6 +113,7 @@ class CaptureRecord:
     settle_ms_actual: int
     keepalive_fired: bool
     frame: Any = None
+    capture_point: str = "boundary"
 
     def to_dict(self) -> dict[str, Any]:
         frame_payload = (
@@ -129,6 +132,7 @@ class CaptureRecord:
             "park_configured": self.park_configured,
             "settle_ms_actual": self.settle_ms_actual,
             "keepalive_fired": self.keepalive_fired,
+            "capture_point": self.capture_point,
             "frame": frame_payload,
         }
 
@@ -139,6 +143,7 @@ class StreamAbort:
     layer: int
     last_reply: str
     error: str
+    heaters_off: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +151,7 @@ class StreamAbort:
             "layer": self.layer,
             "last_reply": self.last_reply,
             "error": self.error,
+            "heaters_off": self.heaters_off,
         }
 
 
@@ -177,6 +183,7 @@ class StreamRunner:
         *,
         capture_callback: Callable[..., Any] | None = None,
         keepalive_interval_s: float = 20.0,
+        audit: AuditLog | None = None,
     ) -> None:
         if keepalive_interval_s <= 0:
             raise ConfigError("keepalive_interval_s must be positive")
@@ -184,6 +191,7 @@ class StreamRunner:
         self.config = config
         self.capture_callback = capture_callback
         self.keepalive_interval_s = keepalive_interval_s
+        self.audit = audit
         self.captures: list[CaptureRecord] = []
         self.abort_record: StreamAbort | None = None
         self._suppress_until_layer: int | None = None
@@ -209,6 +217,8 @@ class StreamRunner:
         layer: int,
         lines_sent: int,
         callback: Callable[..., Any],
+        *,
+        capture_point: str = "boundary",
     ) -> CaptureRecord:
         print(f"[stream] capture at layer {layer}", file=sys.stderr, flush=True)
         park_coords = self.config.park_coords
@@ -288,6 +298,7 @@ class StreamRunner:
             settle_ms_actual=settle_ms_actual,
             keepalive_fired=keepalive_fired,
             frame=frame_result,
+            capture_point=capture_point,
         )
         self.captures.append(record)
         print(
@@ -328,6 +339,9 @@ class StreamRunner:
         is_serial = self.config.resolved_printer == "serial"
         if hasattr(self.client, "set_streaming"):
             self.client.set_streaming(True)
+        clean_eof = False
+        broke_early = False
+        caught_exc: BaseException | None = None
         try:
             with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
                 for raw_line in handle:
@@ -338,11 +352,25 @@ class StreamRunner:
                     is_new_layer = False
                     if is_layer:
                         if saw_gcode_in_layer:
+                            if current_layer >= 1:
+                                if callback is not None and self._should_capture(
+                                    current_layer
+                                ):
+                                    self._run_capture_window(
+                                        current_layer,
+                                        lines_sent,
+                                        callback,
+                                        capture_point="boundary",
+                                    )
+                                    if self._stop_requested:
+                                        broke_early = True
+                                        break
+                                if max_layer is not None and current_layer >= max_layer:
+                                    broke_early = True
+                                    break
                             current_layer += 1
                             saw_gcode_in_layer = False
                             is_new_layer = True
-                            if max_layer is not None and current_layer > max_layer:
-                                break
                     elif line.split(";", 1)[0].strip():
                         saw_gcode_in_layer = True
                     self.client.gcode_script(line)
@@ -355,19 +383,31 @@ class StreamRunner:
                             file=sys.stderr,
                             flush=True,
                         )
-                    if (
-                        is_new_layer
-                        and callback is not None
-                        and self._should_capture(current_layer)
-                    ):
-                        self._run_capture_window(current_layer, lines_sent, callback)
-                        if self._stop_requested:
-                            break
-        except MoonrakerError as exc:
-            drained = (
-                self.client.drain() if hasattr(self.client, "drain") else ""
-            )
-            last_reply = getattr(self.client, "last_reply", "") or drained or str(exc)
+            if (
+                not broke_early
+                and current_layer >= 1
+                and not self._stop_requested
+                and callback is not None
+                and self._should_capture(current_layer)
+            ):
+                self._run_capture_window(
+                    current_layer,
+                    lines_sent,
+                    callback,
+                    capture_point="eof",
+                )
+            clean_eof = not self._stop_requested
+        except BaseException as exc:  # noqa: BLE001
+            caught_exc = exc
+            if isinstance(exc, MoonrakerError):
+                drained = (
+                    self.client.drain() if hasattr(self.client, "drain") else ""
+                )
+                last_reply = (
+                    getattr(self.client, "last_reply", "") or drained or str(exc)
+                )
+            else:
+                last_reply = getattr(self.client, "last_reply", "") or ""
             self.abort_record = StreamAbort(
                 lines_sent=lines_sent,
                 layer=current_layer,
@@ -382,12 +422,37 @@ class StreamRunner:
                 file=sys.stderr,
                 flush=True,
             )
-            if exc.execution_result is None:
-                exc.execution_result = self.abort_record.to_dict()
             raise
         finally:
             if hasattr(self.client, "set_streaming"):
-                self.client.set_streaming(False)
+                try:
+                    self.client.set_streaming(False)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not clean_eof:
+                reason = (
+                    "stop_streaming"
+                    if self._stop_requested
+                    else (
+                        f"abort:{type(caught_exc).__name__}"
+                        if caught_exc is not None
+                        else "abort"
+                    )
+                )
+                heaters_res = safe_heaters_off(
+                    self.client,
+                    self.config.mode,
+                    reason,
+                    self.audit,
+                    layer=current_layer,
+                )
+                if self.abort_record is not None:
+                    self.abort_record = replace(
+                        self.abort_record, heaters_off=heaters_res
+                    )
+                if isinstance(caught_exc, MoonrakerError):
+                    if self.abort_record is not None:
+                        caught_exc.execution_result = self.abort_record.to_dict()
 
         return StreamResult(
             lines_sent=lines_sent,

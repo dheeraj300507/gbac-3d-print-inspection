@@ -16,17 +16,20 @@ printer, it arrived here as a ValidationVerdict that allowed it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .audit import AuditLog
 from .capture import (
     CaptureBundle,
     CaptureNode,
     DirectoryFrameSource,
+    FrameMissing,
     HttpFrameSource,
     NoFrameSource,
     RasterFrameSource,
@@ -35,7 +38,7 @@ from .config import ConfigError, ModelConfig, RunConfig
 from .contracts import ContractError
 from .envelope import Envelope
 from .executor import Executor, ExecutionResult, inverse_command
-from .gate import GateVerdict, evaluate
+from .gate import ROUTE_ESCALATE, GateVerdict, evaluate
 from .ground_truth import generate_ground_truth_for_run
 from .guard import MeasurementGuard, ScriptedGuard
 from .history import RepairHistoryStore
@@ -46,6 +49,7 @@ from .mock_transport import MockTransport
 from .planner import CannedPlanner, FixPlan, HttpPlanner
 from .printer_client import PrinterClient
 from .print_job import PrintJob
+from .safety import safe_heaters_off
 from .serial_transport import SerialPrinterClient
 from .supervisor import (
     Decision,
@@ -119,6 +123,7 @@ class Pipeline:
         history: RepairHistoryStore | None = None,
         guard: Any = None,
         print_job: PrintJob | None = None,
+        correction_window: Callable[[], Any] | None = None,
     ) -> None:
         self.config = config
         self.client = client
@@ -135,6 +140,7 @@ class Pipeline:
         self.envelope = envelope
         self.run_id = run_id
         self.print_job = print_job
+        self._correction_window = correction_window
         self.history = history or RepairHistoryStore(
             config.history_path or (Path(config.runs_dir) / "repair_history.db")
         )
@@ -161,8 +167,9 @@ class Pipeline:
                 "replans_used": 0,
             },
         }
-        self._resumed_layers: set[int] = set()
+        self._resumed_episodes: dict[int, int] = {}
         self._flagged_transport_errors: set[int] = set()
+        self._serial_heaters_handled = False
 
     def preflight(self) -> None:
         """Run printer preflight checks and emit human_flagged on transport failure."""
@@ -375,9 +382,87 @@ class Pipeline:
             )
             raise
 
-    def _inspect_impl(self, layer: int) -> dict[str, Any]:
-        bundle = self._capture(layer, attempt=1)
-        vision = self._analyse_vision(bundle, layer)
+    @contextmanager
+    def _correction_ctx(self, layer: int, *, reason: str) -> Iterator[dict[str, bool]]:
+        ctl = {"resume": True}
+        if self._correction_window is not None:
+            with self._correction_window():
+                yield ctl
+            return
+        if self.config.mode == "dryrun":
+            yield ctl
+            return
+        self._pause(layer, reason=reason)
+        yield ctl
+        if ctl["resume"]:
+            self._resume(layer, reason="fix queued")
+
+    def _no_frame_vision(self, layer: int) -> VisionResult:
+        return VisionResult(
+            layer=layer,
+            report={"assessable": False},
+            parse_ok=False,
+            parse_error="capture_abandoned: no frame recorded",
+            model=getattr(self.vision, "model", "unknown"),
+            prompt_hash="sha256:no_frame",
+            latency_ms=0,
+            images_ref=f"state.captures[{layer}]",
+            failure_reason="vision_no_frame",
+            source=getattr(self.vision, "source", "none"),
+            status="vision_failed",
+            error="capture_abandoned",
+        )
+
+    def _escalate_retake_while_printing(
+        self, layer: int, gate: GateVerdict
+    ) -> GateVerdict:
+        orig_reason = gate.reason
+        if orig_reason == "low_confidence_retake":
+            new_reason = "low_confidence_escalate"
+            defect_cls = gate.defect_class
+        elif orig_reason == "unassessable_retake":
+            new_reason = "unassessable_escalate"
+            defect_cls = None
+        else:
+            new_reason = "parse_failed"
+            defect_cls = None
+        self.audit.write(
+            stage="gate",
+            event="retake_skipped",
+            payload={
+                "layer": layer,
+                "original_route": gate.route,
+                "original_reason": orig_reason,
+                "escalated_reason": new_reason,
+                "note": "retake is not possible while printing",
+            },
+            layer=layer,
+            inputs_ref=gate.vision_ref,
+        )
+        return GateVerdict(
+            layer=gate.layer,
+            route=ROUTE_ESCALATE,
+            defect_class=defect_cls,
+            severity=gate.severity,
+            confidence=gate.confidence,
+            region=gate.region,
+            fixable=False,
+            tests=dict(gate.tests),
+            reason=new_reason,
+            vision_ref=gate.vision_ref,
+        )
+
+    def _analyse_after_capture(
+        self,
+        layer: int,
+        bundle: CaptureBundle | None,
+        *,
+        allow_retake: bool,
+    ) -> dict[str, Any]:
+        if bundle is None:
+            vision = self._no_frame_vision(layer)
+        else:
+            vision = self._analyse_vision(bundle, layer)
         self._record_vision(vision)
 
         gate = evaluate(
@@ -387,16 +472,25 @@ class Pipeline:
             pending_rollback=self.state["pending_rollback"] is not None,
         )
         if gate.route == "retake":
-            self.state["counters"]["retries"]["capture"] += 1
-            bundle = self._capture(layer, attempt=2)
-            vision = self._analyse_vision(bundle, layer)
-            self._record_vision(vision)
-            gate = evaluate(
-                vision,
-                envelope=self.envelope,
-                retake_count=1,
-                pending_rollback=self.state["pending_rollback"] is not None,
-            )
+            if allow_retake:
+                self.state["counters"]["retries"]["capture"] += 1
+                self._pause(layer, reason="vision_retake")
+                bundle = self._capture(layer, attempt=2)
+                self._resume(layer, reason="inspection frame captured")
+                if bundle is None:
+                    vision = self._no_frame_vision(layer)
+                else:
+                    vision = self._analyse_vision(bundle, layer)
+                self._record_vision(vision)
+                gate = evaluate(
+                    vision,
+                    envelope=self.envelope,
+                    retake_count=1,
+                    pending_rollback=self.state["pending_rollback"] is not None,
+                )
+            else:
+                gate = self._escalate_retake_while_printing(layer, gate)
+
         self.state["gates"][layer] = gate
         self.audit.write(
             stage="gate",
@@ -406,16 +500,24 @@ class Pipeline:
             inputs_ref=gate.vision_ref,
         )
 
-        if gate.reason == "clean_resume" and self.state["reference_capture"] is None:
+        if (
+            bundle is not None
+            and gate.reason == "clean_resume"
+            and self.state["reference_capture"] is None
+        ):
             self.state["reference_capture"] = bundle
 
-        # The frame is in hand, so the pause is over. Model calls run while the
-        # next layer prints.
-        self._resume(layer, reason="inspection frame captured")
-
-        due = self._verify_if_due(layer, bundle)
-        if due in ("resumed", "blocked"):
-            return {"layer": layer, "stopped_at": due}
+        if bundle is None:
+            self.audit.write(
+                stage="verifier",
+                event="verify_skipped",
+                payload={"layer": layer, "reason": "no_frame"},
+                layer=layer,
+            )
+        else:
+            due = self._verify_if_due(layer, bundle)
+            if due in ("resumed", "blocked"):
+                return {"layer": layer, "stopped_at": due}
 
         decision = decide_after_gate(
             gate,
@@ -457,26 +559,44 @@ class Pipeline:
         self._record_decision(decision, layer)
 
         if decision.next == "resume":
-            self._resume(layer, reason=decision.reason)
-        elif decision.next == "planner":
+            return {"layer": layer, "gate": gate.to_dict()}
+        if decision.next == "planner":
             self._plan_and_apply(layer, gate)
         else:
             self._flag_human(layer, decision, vision, bundle)
         return {"layer": layer, "gate": gate.to_dict()}
 
+    def _inspect_impl(self, layer: int) -> dict[str, Any]:
+        bundle = self._capture(layer, attempt=1)
+        # The frame is in hand, so the pause is over. Model calls run while the
+        # next layer prints.
+        self._resume(layer, reason="inspection frame captured")
+        return self._analyse_after_capture(layer, bundle, allow_retake=True)
+
     def run(self, max_layer: int | None = None) -> dict[str, Any]:
-        if self.config.resolved_printer == "serial":
-            return self._run_serial(max_layer=max_layer)
-        total = self.config.job.total_layers
-        last = max_layer if max_layer is not None else total
-        layer = self.config.inspect_every_layers
-        while layer <= last:
-            self.inspect(layer)
-            layer += self.config.inspect_every_layers
-        summary = self.summary()
-        self.audit.write(stage="supervisor", event="run_finished", payload=summary)
-        self._maybe_generate_ground_truth()
-        return summary
+        self._serial_heaters_handled = False
+        try:
+            if self.config.resolved_printer == "serial":
+                return self._run_serial(max_layer=max_layer)
+            total = self.config.job.total_layers
+            last = max_layer if max_layer is not None else total
+            layer = self.config.inspect_every_layers
+            while layer <= last:
+                self.inspect(layer)
+                layer += self.config.inspect_every_layers
+            summary = self.summary()
+            self.audit.write(stage="supervisor", event="run_finished", payload=summary)
+            self._maybe_generate_ground_truth()
+            return summary
+        except BaseException as exc:  # noqa: BLE001
+            if not self._serial_heaters_handled:
+                safe_heaters_off(
+                    self.client,
+                    self.config.mode,
+                    f"pipeline_abort:{type(exc).__name__}",
+                    self.audit,
+                )
+            raise
 
     def _maybe_generate_ground_truth(self) -> None:
         if self.config.gcode_path is None:
@@ -492,11 +612,38 @@ class Pipeline:
     def _run_serial(self, *, max_layer: int | None = None) -> dict[str, Any]:
         if self.config.gcode_path is None:
             raise ConfigError("serial backend requires GCODE_FILE (config.gcode_path)")
-        runner = self.print_job or PrintJob(self.client, self.config)
+        runner = self.print_job or PrintJob(self.client, self.config, audit=self.audit)
+        if runner.audit is None:
+            runner.audit = self.audit
 
-        def _on_capture_window(layer: int) -> dict[str, Any]:
+        def _capture_only(layer: int) -> CaptureBundle | None:
+            try:
+                return self._capture(layer, attempt=1)
+            except MoonrakerError as exc:
+                self._flag_transport_failure(
+                    exc,
+                    layer=layer,
+                    stage="capture",
+                    readback=getattr(exc, "kind", None) == "readback_failed",
+                )
+                raise
+
+        def _analyze_off_thread(
+            layer: int, bundle: CaptureBundle | None
+        ) -> dict[str, Any]:
             before_execs = len(self.state["executions"])
-            inspect_result = self.inspect(layer)
+            try:
+                inspect_result = self._analyse_after_capture(
+                    layer, bundle, allow_retake=False
+                )
+            except MoonrakerError as exc:
+                self._flag_transport_failure(
+                    exc,
+                    layer=layer,
+                    stage="supervisor",
+                    readback=getattr(exc, "kind", None) == "readback_failed",
+                )
+                raise
             new_execs = self.state["executions"][before_execs:]
             dispatched = any(
                 not getattr(ex, "withheld", True) and getattr(ex, "all_ok", False)
@@ -522,11 +669,24 @@ class Pipeline:
                 "stop_streaming": decision_is_human and has_safety_or_rollback,
             }
 
-        stream_result = runner.run(
-            self.config.gcode_path,
-            inspect_callback=_on_capture_window,
-            max_layer=max_layer,
-        )
+        prev_cw = self._correction_window
+        self._correction_window = runner.correction_window
+        try:
+            stream_result = runner.run(
+                self.config.gcode_path,
+                capture_callback=_capture_only,
+                analyze_callback=_analyze_off_thread,
+                max_layer=max_layer,
+            )
+        except BaseException:
+            self._serial_heaters_handled = True
+            raise
+        finally:
+            self._correction_window = prev_cw
+
+        if stream_result.stopped:
+            self._serial_heaters_handled = True
+
         self.state["stream"] = stream_result.to_dict()
         summary = self.summary()
         summary["stream"] = stream_result.to_dict()
@@ -614,8 +774,20 @@ class Pipeline:
             return
 
         try:
-            before = self.client.state()
-            result = self.executor.execute(verdict, layer)
+            with self._correction_ctx(layer, reason="applying fix") as resume_state:
+                before = self.client.state()
+                result = self.executor.execute(verdict, layer)
+                self.state["executions"].append(result)
+                for event in result.audit_events:
+                    self.audit.write(
+                        stage="executor",
+                        event=event["event"],
+                        payload=event,
+                        layer=layer,
+                        inputs_ref=verdict.plan_id,
+                    )
+                if not result.all_ok:
+                    resume_state["resume"] = False
         except MoonrakerError as exc:
             partial = getattr(exc, "execution_result", None)
             if partial is not None:
@@ -635,15 +807,6 @@ class Pipeline:
                 readback=getattr(exc, "kind", None) == "readback_failed",
             )
             raise
-        self.state["executions"].append(result)
-        for event in result.audit_events:
-            self.audit.write(
-                stage="executor",
-                event=event["event"],
-                payload=event,
-                layer=layer,
-                inputs_ref=verdict.plan_id,
-            )
         if not result.all_ok:
             self.state["safety_flags"].append(f"send_failed_at_layer_{layer}")
             self._flag_human(
@@ -674,7 +837,6 @@ class Pipeline:
             "before_state": before.to_dict(),
             "withheld": result.withheld,
         }
-        self._resume(layer, reason="fix queued")
 
     def _validate(
         self, plan: FixPlan, *, forbidden_commands: Sequence[str] = ()
@@ -752,7 +914,6 @@ class Pipeline:
 
         if verdict.verdict == "better":
             self.state["active_fix"] = None
-            self._resume(layer, reason=decision.reason)
             return "resumed"
 
         # worse, no_change or inconclusive: put the lever back before anything else
@@ -782,7 +943,10 @@ class Pipeline:
             )
             self.state["validations"].append(rollback_verdict)
             if rollback_verdict.allowed:
-                result: ExecutionResult = self.executor.execute(rollback_verdict, layer)
+                with self._correction_ctx(layer, reason="rollback_fix"):
+                    result: ExecutionResult = self.executor.execute(
+                        rollback_verdict, layer
+                    )
                 self.state["executions"].append(result)
                 verdict = verdict.with_rollback(command, None)
                 self.audit.write(
@@ -906,20 +1070,92 @@ class Pipeline:
         finally:
             self._record_llm_exchanges(self.vision, stage="vision", layer=layer)
 
-    def _capture(self, layer: int, attempt: int) -> CaptureBundle:
+    def _capture(self, layer: int, attempt: int) -> CaptureBundle | None:
+        retries = max(0, int(self.config.capture_retries))
+        base_delay = max(0.0, float(self.config.capture_retry_delay_s))
+        total_tries = 1 + retries
+        source_kind = (
+            self.capture.frame_source.describe()
+            if hasattr(self.capture, "frame_source")
+            else "unknown"
+        )
+        last_exc: Exception | None = None
+
+        for try_idx in range(total_tries):
+            try:
+                bundle = self.capture.capture(layer, attempt)
+            except MoonrakerError as exc:
+                self._flag_transport_failure(exc, layer=layer, stage="capture")
+                raise
+            except (FrameMissing, OSError) as exc:
+                last_exc = exc
+                self.audit.write(
+                    stage="capture",
+                    event="capture_failed",
+                    payload={
+                        "layer": layer,
+                        "attempt": try_idx + 1,
+                        "source": source_kind,
+                        "error": str(exc),
+                    },
+                    layer=layer,
+                )
+                if try_idx < retries and base_delay > 0.0:
+                    time.sleep(base_delay * (2**try_idx))
+            else:
+                self.state["captures"][layer] = bundle
+                self.audit.write(
+                    stage="capture",
+                    event="layer_captured",
+                    payload=bundle.to_dict(),
+                    layer=layer,
+                )
+                return bundle
+
+        self.audit.write(
+            stage="capture",
+            event="capture_abandoned",
+            payload={
+                "layer": layer,
+                "attempts": total_tries,
+                "source": source_kind,
+                "error": str(last_exc) if last_exc is not None else "unknown",
+            },
+            layer=layer,
+        )
         try:
-            bundle = self.capture.capture(layer, attempt)
+            printer_state = self.client.state().to_dict()
         except MoonrakerError as exc:
             self._flag_transport_failure(exc, layer=layer, stage="capture")
             raise
-        self.state["captures"][layer] = bundle
-        self.audit.write(
-            stage="capture",
-            event="layer_captured",
-            payload=bundle.to_dict(),
+        missing_bundle = CaptureBundle(
+            run_id=self.run_id,
             layer=layer,
+            captured_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+            mode=self.config.mode,
+            images={
+                "top": {
+                    "path": None,
+                    "sha256": None,
+                    "bytes": 0,
+                    "status": "missing",
+                    "source": source_kind,
+                },
+                "front": {
+                    "path": None,
+                    "sha256": None,
+                    "bytes": 0,
+                    "status": "not_configured",
+                },
+            },
+            state=printer_state,
+            capture_attempt=attempt,
+            head_parked_ack=None,
+            settle_ms=self.config.camera.settle_ms,
+            top_bytes=b"",
         )
-        return bundle
+        self.state["captures"][layer] = missing_bundle
+        return None
 
     def _record_vision(self, vision: VisionResult) -> None:
         self.state["vision"][vision.layer] = vision
@@ -942,15 +1178,30 @@ class Pipeline:
             model=decision.model,
         )
 
+    def _pause(self, layer: int, *, reason: str) -> bool:
+        if self.config.mode == "dryrun":
+            sent = False
+        elif hasattr(self.client, "pause"):
+            self.client.pause()
+            sent = True
+        else:
+            sent = False
+        self.audit.write(
+            stage="supervisor",
+            event="print_paused",
+            payload={"reason": reason, "sent": sent},
+            layer=layer,
+        )
+        return sent
+
     def _resume(self, layer: int, *, reason: str) -> None:
-        if layer in self._resumed_layers:
-            return
         sent = self.executor.resume()
-        self._resumed_layers.add(layer)
+        episode = self._resumed_episodes.get(layer, 0) + 1
+        self._resumed_episodes[layer] = episode
         self.audit.write(
             stage="supervisor",
             event="print_resumed",
-            payload={"reason": reason, "sent": sent},
+            payload={"reason": reason, "sent": sent, "episode": episode},
             layer=layer,
         )
 

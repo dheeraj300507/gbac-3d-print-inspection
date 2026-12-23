@@ -248,15 +248,31 @@ def test_the_executor_refuses_a_refused_verdict(
 def test_a_missing_frame_stops_with_a_usable_message(
     tmp_path: Path, repo_root: Path
 ) -> None:
-    from gbac.capture import FrameMissing
+    """Missing frame retries capture, logs capture_abandoned, flags vision_no_frame, and resumes."""
+    from dataclasses import replace
 
     empty = tmp_path / "empty_frames"
     empty.mkdir()
-    config = make_config(tmp_path, empty, repo_root, mode="dryrun")
+    config = replace(
+        make_config(tmp_path, empty, repo_root, mode="dryrun"),
+        capture_retries=2,
+        capture_retry_delay_s=0.0,
+    )
     pipeline = manual_pipeline(config)
-    with pytest.raises(FrameMissing) as caught:
-        pipeline.run(max_layer=5)
-    assert "layer_0005.jpg" in str(caught.value)
+    summary = pipeline.run(max_layer=5)
+
+    assert summary["layers_inspected"] == [5]
+    assert summary["human_flags"] == 1
+    assert summary["frames_recorded"] is False
+    events = [r["event"] for r in pipeline.audit.records()]
+    assert events.count("capture_failed") == 3
+    assert events.count("capture_abandoned") == 1
+    assert "verify_skipped" in events
+    gate_ev = next(r for r in pipeline.audit.records() if r["event"] == "gate_verdict")
+    assert gate_ev["payload"]["route"] == "escalate"
+    assert gate_ev["payload"]["reason"] == "vision_no_frame"
+    assert pipeline.state["captures"][5].images["top"]["status"] == "missing"
+    assert pipeline.state["captures"][5].top_bytes == b""
 
 
 @pytest.mark.parametrize("mode", ["dryrun", "live"])

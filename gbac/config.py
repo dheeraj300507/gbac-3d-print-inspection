@@ -184,6 +184,8 @@ class RunConfig:
     envelope_path: Path = Path("configs/envelope.json")
     inspect_every_layers: int = 5
     fix_delay_layers: int = 5
+    capture_retries: int = 2
+    capture_retry_delay_s: float = 0.5
     verify_tolerance: dict[str, float | None] | float | None = field(
         default_factory=lambda: dict(PROVISIONAL_VERIFY_TOLERANCE)
     )
@@ -221,6 +223,10 @@ class RunConfig:
             raise ConfigError("park_standby_c must be non-negative")
         if self.inspect_every_layers < 1:
             raise ConfigError("inspect_every_layers must be at least 1")
+        if self.capture_retries < 0:
+            raise ConfigError("capture_retries must be non-negative")
+        if self.capture_retry_delay_s < 0:
+            raise ConfigError("capture_retry_delay_s must be non-negative")
 
     @property
     def park_coords(self) -> tuple[float, float, float | None] | None:
@@ -444,6 +450,8 @@ def from_env(env_file: str | Path | None = ".env") -> RunConfig:
         envelope_path=_env_path(dotenv, "ENVELOPE_FILE", "configs/envelope.json"),
         inspect_every_layers=_env_int(dotenv, "INSPECT_EVERY_LAYERS", 5),
         fix_delay_layers=_env_int(dotenv, "FIX_DELAY_LAYERS", 5),
+        capture_retries=_env_int(dotenv, "GBAC_CAPTURE_RETRIES", 2),
+        capture_retry_delay_s=_env_float(dotenv, "GBAC_CAPTURE_RETRY_DELAY_S", 0.5),
         verify_tolerance=(
             parse_tolerance(tolerance)
             if tolerance is not None

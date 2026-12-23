@@ -703,3 +703,11 @@ class SerialPrinterClient:
             reply = self._send_line("M105", timeout_s=self.keepalive_timeout_s)
             parse_m105(reply)
             return reply
+
+    def heaters_off(self, *, timeout_s: float = 2.0) -> str:
+        """Turn off hotend and heated bed with a short per-line timeout."""
+        with self._lock:
+            self._ensure_open()
+            r1 = self._send_line("M104 S0", timeout_s=timeout_s)
+            r2 = self._send_line("M140 S0", timeout_s=timeout_s)
+            return f"{r1}; {r2}"

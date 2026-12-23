@@ -11,6 +11,7 @@ only record of what the loop decided and why.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,12 @@ from typing import Any
 EVENTS = frozenset(
     {
         "layer_captured",
+        "capture_failed",
+        "capture_abandoned",
         "vision_result",
         "llm_exchange",
         "gate_verdict",
+        "retake_skipped",
         "supervisor_decision",
         "plan_proposed",
         "command_validated",
@@ -31,10 +35,12 @@ EVENTS = frozenset(
         "command_withheld",
         "fix_verified",
         "fix_rolled_back",
+        "verify_skipped",
         "human_flagged",
         "print_resumed",
         "print_paused",
         "print_stopped",
+        "heaters_off",
         "guard_blocked",
         "guard_passed",
         "run_finished",
@@ -51,6 +57,7 @@ class AuditLog:
         self.path = Path(path)
         self.run_id = run_id
         self.mode = mode
+        self._lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def write(
@@ -76,8 +83,10 @@ class AuditLog:
             "payload": payload,
             "mode": self.mode,
         }
-        with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, default=str) + "\n")
+        line = json.dumps(record, default=str) + "\n"
+        with self._lock:
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(line)
         return record
 
     def records(self) -> list[dict[str, Any]]:

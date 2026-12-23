@@ -110,7 +110,7 @@ class MockTransport:
         return [part.split("[", 1)[0] for part in query.split("&") if part]
 
     def _apply(self, line: str) -> None:
-        """Apply the four allowlisted families, and only those."""
+        """Apply the four allowlisted families plus M140 for heater shutdown."""
         tokens = line.split()
         if not tokens:
             return
@@ -127,6 +127,8 @@ class MockTransport:
             gcode_move["speed_factor"] = round(params["S"] / 100.0, 4)
         elif family == "M104" and "S" in params:
             self.status["extruder"]["target"] = params["S"]
+        elif family == "M140" and "S" in params:
+            self.status["heater_bed"]["target"] = params["S"]
         elif family == "SET_GCODE_OFFSET":
             if "Z" in params:
                 gcode_move["homing_origin"][2] = params["Z"]
