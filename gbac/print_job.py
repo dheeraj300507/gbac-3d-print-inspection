@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
 import re
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Callable
 
+from .audit import AuditLog
 from .config import ConfigError, RunConfig
 from .moonraker import MoonrakerError
 from .printer_client import PrinterClient
+from .safety import safe_heaters_off
 from .stream_runner import (
     CaptureRecord,
     StreamAbort,
@@ -39,10 +43,10 @@ class PrintJob:
     when present in the file, with a Z-coordinate change on ``G0``/``G1`` as the
     fallback when no explicit layer comments exist.
 
-    Never sends ``M25``. Sends ``M400`` before frame capture, runs the
-    inspection/correction callback, and restores the exact positioning and
-    extrusion state (``G90``/``G91``, ``M82``/``M83``, and ``G92 E<pos>`` in
-    absolute extrusion mode) on resume before streaming resumes.
+    Never sends ``M25``. Sends ``M400`` before frame capture, optionally splits
+    capture (under write lock) from model inference (off-thread) via
+    ``analyze_callback`` + ``correction_window``, and restores exact positioning
+    and extrusion state on resume before streaming resumes.
     """
 
     def __init__(
@@ -51,21 +55,32 @@ class PrintJob:
         config: RunConfig | None = None,
         *,
         inspect_callback: Callable[..., Any] | None = None,
+        capture_callback: Callable[..., Any] | None = None,
+        analyze_callback: Callable[..., Any] | None = None,
         keepalive_interval_s: float = 20.0,
         every_layer: bool = False,
+        audit: AuditLog | None = None,
     ) -> None:
         if keepalive_interval_s <= 0:
             raise ConfigError("keepalive_interval_s must be positive")
         self.client = client
         self.config = config
         self.inspect_callback = inspect_callback
+        self.capture_callback = capture_callback
+        self.analyze_callback = analyze_callback
         self.keepalive_interval_s = keepalive_interval_s
         self.every_layer = every_layer
+        self.audit = audit
 
+        self._write_lock = threading.RLock()
         self.captures: list[CaptureRecord] = []
         self.abort_record: StreamAbort | None = None
         self._suppress_until_layer: int | None = None
         self._stop_requested = False
+
+        # Background analysis state (when analyze_callback is provided)
+        self._analysis_thread: threading.Thread | None = None
+        self._analysis_holder: dict[str, Any] | None = None
 
         # Modal state tracked across the streamed G-code file
         self._relative_positioning = False
@@ -105,6 +120,24 @@ class PrintJob:
         ):
             return False
         return layer % self.inspect_every_layers == 0
+
+    def _would_z_change(self, command: str) -> bool:
+        """Return True if a stripped G0/G1 command moves Z to a new height."""
+        if not command:
+            return False
+        opcode = command.split()[0].upper()
+        if opcode not in ("G0", "G1"):
+            return False
+        match = _Z_PARAM_RE.search(command)
+        if match is None:
+            return False
+        z_val = float(match.group(1))
+        new_z = (
+            (self._current_z or 0.0) + z_val
+            if self._relative_positioning
+            else z_val
+        )
+        return self._current_z is None or abs(new_z - self._current_z) > 1e-6
 
     def _update_modal_state(self, command: str) -> tuple[bool, float | None]:
         """Update modal positioning/extrusion/E/Z state for one stripped command.
@@ -173,16 +206,59 @@ class PrintJob:
         if not relative_extrusion:
             self.client.gcode_script(f"G92 E{round(current_e, 5):g}")
 
-    def _run_pause_window(
+    @contextmanager
+    def correction_window(self) -> Iterator[None]:
+        """Serialize a mid-print correction behind M400 while blocking the stream."""
+        with self._write_lock:
+            self.client.gcode_script("M400")
+            self.client.gcode_script("G4 P100")
+            yield
+
+    def _run_with_keepalive(
+        self,
+        callback: Callable[..., Any],
+        layer: int,
+        settled_pos: tuple[float, float, float],
+    ) -> tuple[Any, bool]:
+        done = threading.Event()
+        holder: dict[str, Any] = {"result": None, "error": None}
+
+        def _worker() -> None:
+            try:
+                holder["result"] = _invoke_callback(callback, layer, settled_pos)
+            except BaseException as exc:  # noqa: BLE001
+                holder["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+
+        keepalive_fired = False
+        while not done.wait(timeout=self.keepalive_interval_s):
+            if hasattr(self.client, "keepalive"):
+                self.client.keepalive()
+            else:
+                self.client.gcode_script("M105")
+            keepalive_fired = True
+
+        thread.join()
+        if holder["error"] is not None:
+            raise holder["error"]
+        return (holder["result"], keepalive_fired)
+
+    def _open_pause_window(
         self,
         layer: int,
-        lines_sent: int,
-        callback: Callable[..., Any],
-    ) -> CaptureRecord:
+        callback: Callable[..., Any] | None,
+    ) -> tuple[Any, tuple[bool, bool, float], tuple[float, float, float] | None, bool, float, bool]:
+        """Pause, park, settle, and capture while holding ``_write_lock``."""
         print(f"[stream] capture at layer {layer}", file=sys.stderr, flush=True)
-        saved_rel_pos = self._relative_positioning
-        saved_rel_ext = self._relative_extrusion
-        saved_e = self._current_e
+        saved_modal = (
+            self._relative_positioning,
+            self._relative_extrusion,
+            self._current_e,
+        )
 
         if hasattr(self.client, "pause"):
             self.client.pause()
@@ -212,59 +288,141 @@ class PrintJob:
         recorded_park_position: tuple[float, float, float] | None = (
             settled_pos if park_configured else None
         )
-
         m400_done_at = getattr(self.client, "last_m400_done_at", None)
         if m400_done_at is None:
             m400_done_at = time.monotonic()
 
-        done = threading.Event()
-        holder: dict[str, Any] = {"result": None, "error": None}
-
-        def _worker() -> None:
-            try:
-                holder["result"] = _invoke_callback(callback, layer, settled_pos)
-            except BaseException as exc:  # noqa: BLE001
-                holder["error"] = exc
-            finally:
-                done.set()
-
-        thread = threading.Thread(target=_worker, daemon=True)
-        thread.start()
-
+        cb_result = None
         keepalive_fired = False
-        while not done.wait(timeout=self.keepalive_interval_s):
-            if hasattr(self.client, "keepalive"):
-                self.client.keepalive()
-            else:
-                self.client.gcode_script("M105")
-            keepalive_fired = True
-
-        thread.join()
-        if holder["error"] is not None:
-            raise holder["error"]
-
-        frame_arrived_at = time.monotonic()
-        settle_ms_actual = max(
-            0, int(round((frame_arrived_at - m400_done_at) * 1000.0))
+        if callback is not None:
+            cb_result, keepalive_fired = self._run_with_keepalive(
+                callback, layer, settled_pos
+            )
+        return (
+            cb_result,
+            saved_modal,
+            recorded_park_position,
+            park_configured,
+            m400_done_at,
+            keepalive_fired,
         )
-        frame_result = holder["result"]
-        if isinstance(frame_result, Mapping):
-            if frame_result.get("correction_dispatched") or (
-                frame_result.get("commands_sent") or 0
+
+    def _close_pause_window(
+        self,
+        saved_modal: tuple[bool, bool, float],
+        *,
+        do_resume: bool,
+    ) -> None:
+        """Unpark, prime, and restore modal positioning/extrusion before resuming stream."""
+        if not do_resume:
+            return
+        if getattr(self.client, "is_paused", False) and hasattr(
+            self.client, "resume"
+        ):
+            self.client.resume()
+        saved_rel_pos, saved_rel_ext, saved_e = saved_modal
+        self._restore_extrusion_state(
+            relative_positioning=saved_rel_pos,
+            relative_extrusion=saved_rel_ext,
+            current_e=saved_e,
+        )
+
+    def _apply_analysis_outcome(self, layer: int, outcome: Any) -> None:
+        if isinstance(outcome, Mapping):
+            if outcome.get("correction_dispatched") or (
+                outcome.get("commands_sent") or 0
             ) > 0:
                 self.notify_correction_dispatched(layer)
-            if _should_stop_streaming(frame_result):
+            if _should_stop_streaming(outcome):
                 self._stop_requested = True
 
-        if not self._stop_requested:
-            if getattr(self.client, "is_paused", False) and hasattr(
-                self.client, "resume"
-            ):
-                self.client.resume()
-            self._restore_extrusion_state(
-                relative_positioning=saved_rel_pos,
-                relative_extrusion=saved_rel_ext,
-                current_e=saved_e,
+    def _join_analysis(self, *, suppress_error: bool = False) -> None:
+        """Join any in-flight worker analysis outside ``_write_lock``."""
+        thread = self._analysis_thread
+        holder = self._analysis_holder
+        if thread is None:
+            return
+        thread.join()
+        self._analysis_thread = None
+        self._analysis_holder = None
+        if holder is None:
+            return
+        if holder["error"] is not None:
+            if suppress_error:
+                return
+            raise holder["error"]
+        rec_idx = holder["record_index"]
+        layer = holder["layer"]
+        outcome = holder["result"]
+        if 0 <= rec_idx < len(self.captures):
+            self.captures[rec_idx] = replace(self.captures[rec_idx], frame=outcome)
+        self._apply_analysis_outcome(layer, outcome)
+
+    def _poll_analysis(self) -> None:
+        if self._analysis_thread is not None and not self._analysis_thread.is_alive():
+            self._join_analysis()
+
+    def _run_pause_window(
+        self,
+        layer: int,
+        lines_sent: int,
+        callback: Callable[..., Any] | None,
+        *,
+        capture_point: str = "boundary",
+        analyze_cb: Callable[..., Any] | None = None,
+    ) -> CaptureRecord:
+        if analyze_cb is None:
+            with self._write_lock:
+                (
+                    frame_result,
+                    saved_modal,
+                    recorded_park_position,
+                    park_configured,
+                    m400_done_at,
+                    keepalive_fired,
+                ) = self._open_pause_window(layer, callback)
+                settle_ms_actual = max(
+                    0, int(round((time.monotonic() - m400_done_at) * 1000.0))
+                )
+                self._apply_analysis_outcome(layer, frame_result)
+                self._close_pause_window(
+                    saved_modal, do_resume=not self._stop_requested
+                )
+            record = CaptureRecord(
+                layer=layer,
+                lines_sent=lines_sent,
+                park_position=recorded_park_position,
+                park_configured=park_configured,
+                settle_ms_actual=settle_ms_actual,
+                keepalive_fired=keepalive_fired,
+                frame=frame_result,
+                capture_point=capture_point,
+            )
+            self.captures.append(record)
+            print(
+                f"[stream] capture closed at layer {layer} ({settle_ms_actual} ms)",
+                file=sys.stderr,
+                flush=True,
+            )
+            return record
+
+        # Two-phase split: capture + park-return + resume finish under write_lock,
+        # then model/decision runs off-thread while streaming continues.
+        self._join_analysis()
+        if self._stop_requested:
+            return self.captures[-1]
+        with self._write_lock:
+            (
+                capture_bundle,
+                saved_modal,
+                recorded_park_position,
+                park_configured,
+                m400_done_at,
+                keepalive_fired,
+            ) = self._open_pause_window(layer, callback)
+            self._close_pause_window(saved_modal, do_resume=True)
+            settle_ms_actual = max(
+                0, int(round((time.monotonic() - m400_done_at) * 1000.0))
             )
 
         record = CaptureRecord(
@@ -274,14 +432,34 @@ class PrintJob:
             park_configured=park_configured,
             settle_ms_actual=settle_ms_actual,
             keepalive_fired=keepalive_fired,
-            frame=frame_result,
+            frame=capture_bundle,
+            capture_point=capture_point,
         )
+        rec_index = len(self.captures)
         self.captures.append(record)
         print(
             f"[stream] capture closed at layer {layer} ({settle_ms_actual} ms)",
             file=sys.stderr,
             flush=True,
         )
+
+        holder: dict[str, Any] = {
+            "layer": layer,
+            "record_index": rec_index,
+            "result": None,
+            "error": None,
+        }
+
+        def _analysis_worker() -> None:
+            try:
+                holder["result"] = analyze_cb(layer, capture_bundle)
+            except BaseException as exc:  # noqa: BLE001
+                holder["error"] = exc
+
+        thread = threading.Thread(target=_analysis_worker, daemon=True)
+        self._analysis_holder = holder
+        self._analysis_thread = thread
+        thread.start()
         return record
 
     def run(
@@ -289,17 +467,36 @@ class PrintJob:
         path: str | Path,
         *,
         inspect_callback: Callable[..., Any] | None = None,
+        capture_callback: Callable[..., Any] | None = None,
+        analyze_callback: Callable[..., Any] | None = None,
         max_layer: int | None = None,
     ) -> StreamResult:
         """Stream `path` line-by-line, pausing host-side at inspected layer boundaries."""
         gcode_path = Path(path)
         if not gcode_path.is_file():
             raise ConfigError(f"G-code file not found: {gcode_path}")
-        callback = (
-            inspect_callback
-            if inspect_callback is not None
-            else self.inspect_callback
+
+        analyze_cb = (
+            analyze_callback
+            if analyze_callback is not None
+            else self.analyze_callback
         )
+        if analyze_cb is not None:
+            cap_cb = (
+                capture_callback
+                if capture_callback is not None
+                else self.capture_callback
+            )
+        else:
+            cap_cb = (
+                inspect_callback
+                if inspect_callback is not None
+                else (
+                    capture_callback
+                    if capture_callback is not None
+                    else self.inspect_callback
+                )
+            )
 
         total_lines = 0
         has_layer_markers = False
@@ -317,6 +514,8 @@ class PrintJob:
         self.abort_record = None
         self._suppress_until_layer = None
         self._stop_requested = False
+        self._analysis_thread = None
+        self._analysis_holder = None
         self._relative_positioning = False
         self._relative_extrusion = False
         self._current_e = 0.0
@@ -327,8 +526,13 @@ class PrintJob:
             if self.config is not None
             else True
         )
+        mode = self.config.mode if self.config is not None else "serial"
         if hasattr(self.client, "set_streaming"):
             self.client.set_streaming(True)
+
+        clean_eof = False
+        broke_early = False
+        caught_exc: BaseException | None = None
         try:
             with open(gcode_path, "r", encoding="utf-8", errors="replace") as handle:
                 for raw_line in handle:
@@ -337,8 +541,7 @@ class PrintJob:
                         continue
 
                     cmd = _strip_comment(line)
-                    z_changed, _new_z = self._update_modal_state(cmd)
-
+                    z_changed = self._would_z_change(cmd) if not has_layer_markers else False
                     is_boundary = (
                         _is_layer_marker(line)
                         if has_layer_markers
@@ -347,16 +550,43 @@ class PrintJob:
                     is_new_layer = False
                     if is_boundary:
                         if not has_layer_markers or saw_gcode_in_layer:
+                            if current_layer >= 1:
+                                self._join_analysis()
+                                if self._stop_requested:
+                                    broke_early = True
+                                    break
+                                if cap_cb is not None and self._should_capture(
+                                    current_layer
+                                ):
+                                    self._run_pause_window(
+                                        current_layer,
+                                        lines_sent,
+                                        cap_cb,
+                                        capture_point="boundary",
+                                        analyze_cb=analyze_cb,
+                                    )
+                                    if self._stop_requested:
+                                        broke_early = True
+                                        break
+                                if max_layer is not None and current_layer >= max_layer:
+                                    broke_early = True
+                                    break
                             current_layer += 1
                             saw_gcode_in_layer = not has_layer_markers
                             is_new_layer = True
-                            if max_layer is not None and current_layer > max_layer:
-                                break
                     elif cmd:
                         saw_gcode_in_layer = True
 
-                    self.client.gcode_script(line)
-                    lines_sent += 1
+                    self._poll_analysis()
+                    if self._stop_requested:
+                        broke_early = True
+                        break
+
+                    with self._write_lock:
+                        self.client.gcode_script(line)
+                        self._update_modal_state(cmd)
+                        lines_sent += 1
+
                     if is_new_layer or (lines_sent % 100 == 0):
                         elapsed = _format_elapsed(time.monotonic() - started_at)
                         print(
@@ -365,19 +595,42 @@ class PrintJob:
                             file=sys.stderr,
                             flush=True,
                         )
-                    if (
-                        is_new_layer
-                        and callback is not None
-                        and self._should_capture(current_layer)
-                    ):
-                        self._run_pause_window(current_layer, lines_sent, callback)
-                        if self._stop_requested:
-                            break
-        except MoonrakerError as exc:
-            drained = (
-                self.client.drain() if hasattr(self.client, "drain") else ""
-            )
-            last_reply = getattr(self.client, "last_reply", "") or drained or str(exc)
+
+                    self._poll_analysis()
+                    if self._stop_requested:
+                        broke_early = True
+                        break
+
+            self._join_analysis()
+            if (
+                not broke_early
+                and not self._stop_requested
+                and current_layer >= 1
+                and cap_cb is not None
+                and self._should_capture(current_layer)
+            ):
+                self._run_pause_window(
+                    current_layer,
+                    lines_sent,
+                    cap_cb,
+                    capture_point="eof",
+                    analyze_cb=analyze_cb,
+                )
+                self._join_analysis()
+
+            clean_eof = not self._stop_requested
+        except BaseException as exc:  # noqa: BLE001
+            caught_exc = exc
+            self._join_analysis(suppress_error=True)
+            if isinstance(exc, MoonrakerError):
+                drained = (
+                    self.client.drain() if hasattr(self.client, "drain") else ""
+                )
+                last_reply = (
+                    getattr(self.client, "last_reply", "") or drained or str(exc)
+                )
+            else:
+                last_reply = getattr(self.client, "last_reply", "") or ""
             self.abort_record = StreamAbort(
                 lines_sent=lines_sent,
                 layer=current_layer,
@@ -392,12 +645,38 @@ class PrintJob:
                 file=sys.stderr,
                 flush=True,
             )
-            if exc.execution_result is None:
-                exc.execution_result = self.abort_record.to_dict()
             raise
         finally:
+            self._join_analysis(suppress_error=True)
             if hasattr(self.client, "set_streaming"):
-                self.client.set_streaming(False)
+                try:
+                    self.client.set_streaming(False)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not clean_eof:
+                reason = (
+                    "stop_streaming"
+                    if self._stop_requested
+                    else (
+                        f"abort:{type(caught_exc).__name__}"
+                        if caught_exc is not None
+                        else "abort"
+                    )
+                )
+                heaters_res = safe_heaters_off(
+                    self.client,
+                    mode,
+                    reason,
+                    self.audit,
+                    layer=current_layer,
+                )
+                if self.abort_record is not None:
+                    self.abort_record = replace(
+                        self.abort_record, heaters_off=heaters_res
+                    )
+                if isinstance(caught_exc, MoonrakerError):
+                    if self.abort_record is not None:
+                        caught_exc.execution_result = self.abort_record.to_dict()
 
         return StreamResult(
             lines_sent=lines_sent,

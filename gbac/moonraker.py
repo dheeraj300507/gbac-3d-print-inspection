@@ -255,6 +255,10 @@ class MoonrakerClient:
         result = self.transport.post("/printer/gcode/script", {"script": script})
         return str(result) if not isinstance(result, dict) else "ok"
 
+    def heaters_off(self) -> str:
+        """Turn off hotend and heated bed via a single Moonraker G-code script."""
+        return self.gcode_script("M104 S0\nM140 S0")
+
     # 5
     def pause(self) -> str:
         return str(self.transport.post("/printer/print/pause"))

@@ -239,7 +239,7 @@ def test_transport_failure_readback_failed_emits_human_flagged(
     with pytest.raises(MoonrakerError, match="readback"):
         pipe.run(max_layer=25)
 
-    assert fake_moonraker.scripts == ["M221 S105"]
+    assert fake_moonraker.scripts == ["M221 S105", "M104 S0\nM140 S0"]
     flags = _flags_from(pipe.audit.path)
     assert len(flags) == 1
     assert flags[0]["payload"]["reason_code"] == "readback_failed"

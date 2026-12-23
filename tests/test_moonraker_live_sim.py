@@ -457,10 +457,10 @@ def test_live_mode_command_accepted_then_readback_fails_stops_no_second_command(
         pipe.run(max_layer=25)
 
     # First command was accepted by Moonraker, readback immediately failed, and no
-    # second command (fix or rollback) was ever sent.
-    assert fake_moonraker.scripts == ["M221 S105"]
+    # second fix or rollback command was sent; only safe heaters-off ran on abort.
+    assert fake_moonraker.scripts == ["M221 S105", "M104 S0\nM140 S0"]
     gcode_posts = [
         body for method, path, body in fake_moonraker.requests
         if method == "POST" and path == "/printer/gcode/script"
     ]
-    assert len(gcode_posts) == 1
+    assert len(gcode_posts) == 2
